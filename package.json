@@ -1,0 +1,36 @@
+{
+  "name": "tomato-live",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Tomato Live — Order dispatch and live tracking backend with async worker, Redis GEO/PostGIS-ready storage, HMAC payments, SSE tracking, and tool-grounded AI support.",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/infra/pg',{recursive:true});fs.copyFileSync('src/infra/pg/schema.sql','dist/infra/pg/schema.sql')\"",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "test:race": "tsx --test tests/dispatch-race.test.ts",
+    "simulate": "tsx scripts/simulator.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fastify/cors": "^10.0.1",
+    "@fastify/swagger": "^9.4.0",
+    "@fastify/swagger-ui": "^5.2.0",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.2.0",
+    "ioredis": "^5.4.2",
+    "pg": "^8.13.1",
+    "zod": "^3.24.1",
+    "zod-to-json-schema": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
