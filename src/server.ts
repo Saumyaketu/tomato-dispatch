@@ -27,6 +27,7 @@ async function main() {
       host: config.host,
       storageMode: infra.mode,
       evalHooks: config.enableEvalHooks,
+      demo: `http://localhost:${config.port}/demo`,
       docs: `http://localhost:${config.port}/docs`,
     },
     'Tomato Live backend started'

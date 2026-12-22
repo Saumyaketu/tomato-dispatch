@@ -13,6 +13,7 @@ import { RiderService } from './modules/riders/rider.service.js';
 import { SupportService } from './modules/support/support.service.js';
 import { TrackingHub } from './modules/tracking/tracking.hub.js';
 import { registerAuthRoutes } from './routes/auth.routes.js';
+import { registerDemoRoutes } from './routes/demo.routes.js';
 import { registerEvalRoutes } from './routes/eval.routes.js';
 import { registerOpsRoutes } from './routes/ops.routes.js';
 import { registerOrderRoutes } from './routes/order.routes.js';
@@ -235,8 +236,9 @@ export async function buildApp(config: AppConfig, infra: Infrastructure): Promis
   registerPaymentRoutes(app, { payments });
   registerTrackingRoutes(app, { auth, orders, tracking });
   registerSupportRoutes(app, { auth, support, config, infra });
-  registerEvalRoutes(app, { auth, config });
+  registerEvalRoutes(app, { auth, config, adminToken: seededAdmin.token });
   registerOpsRoutes(app, { auth, infra, dispatch, support });
+  registerDemoRoutes(app, { config });
 
   await app.ready();
 

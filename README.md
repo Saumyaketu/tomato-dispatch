@@ -43,6 +43,7 @@ npm install
 npm run build
 npm start
 ```
+Interactive test console: `http://localhost:3000/demo` (one-click actor seeding, orders, HMAC payment simulator, offers, live SSE map, AI support, ops metrics).
 Interactive OpenAPI docs: `http://localhost:3000/docs` (spec at `/docs/json`).
 
 ### Production (Docker Compose: PostgreSQL 16 + Redis 7 + API)
