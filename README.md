@@ -67,9 +67,6 @@ docker compose up --build
 | `POST /api/riders/:id/offers/:offerId/reject` | Matching `rider` / `admin` | Marks offer `REJECTED` and immediately re-enqueues next rider. |
 | `GET /api/orders/:id/track` | Owner / assigned / `admin` (`Authorization` or `?token=`) | SSE stream: `snapshot`, `order.status`, `rider.assigned`, `rider.location` (with updated `eta_seconds`), `order.delivered`, `order.cancelled`, 15s keep-alive heartbeats. |
 | `POST /api/payments/webhook` *(test hook)* | `X-Signature: t=<unix>,v1=<hex>` | Verifies HMAC-SHA256 over `"<t>.<rawBody>"` with `PAYMENT_WEBHOOK_SECRET` (`whsec_aiopen_r2_test`), rejects bad signatures & stale timestamps (`> 300s`), deduplicates event `id` idempotently (`200 { duplicate: true }`), checks amount. |
-| `POST /api/orders/:id/payment/razorpay` | `customer` / `admin` | Creates a Razorpay order (amount in paise, `notes.order_id` set) for Razorpay Checkout. |
-| `POST /api/payments/razorpay/verify` | `customer` / `admin` | Verifies Checkout `HMAC-SHA256(razorpay_order_id\|razorpay_payment_id)` signature, cross-checks Razorpay API, and marks order `PAID`. |
-| `POST /api/payments/razorpay/webhook` | `X-Razorpay-Signature` | Verifies raw-body HMAC-SHA256 with `RAZORPAY_WEBHOOK_SECRET`, handles `payment.captured` / `order.paid` / `payment.failed` (paise→major), deduplicates via `x-razorpay-event-id`. |
 | `POST /api/support/ask` | Authenticated | Executes real tool calls (`get_order_snapshot`, `get_dispatch_history`, `get_rider_telemetry`, `classify_delay_reason`) and returns grounded answer + `delay_classification`. Uses OpenAI/Gemini when API key is set; otherwise uses deterministic grounded synthesis. |
 | `POST /api/eval/actors` *(test hook)* | `ENABLE_EVAL_HOOKS=true` | Returns `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}` seeded online near `near`. |
 | `GET /api/ops/surge`, `/api/ops/metrics`, `/api/ops/delays` | Public (`/surge`) / `admin` | Surge multiplier, invariant check (`double_assigned_orders === 0`), delay classification summary. |
@@ -140,7 +137,6 @@ See [`.env.example`](.env.example) for the complete list. Key required deploymen
 - `STORAGE_MODE` (`auto` | `memory` | `postgres-redis`)
 - `DATABASE_URL` and `REDIS_URL`
 - `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`
-- Optional Razorpay Test/Live Mode: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `RAZORPAY_CURRENCY`
 - `ENABLE_EVAL_HOOKS=true`
 - `JWT_SECRET`
 - Optional: `GEMINI_API_KEY` or `OPENAI_API_KEY` for LLM synthesis on top of grounded tool outputs.
