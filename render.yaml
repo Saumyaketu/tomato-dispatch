@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: STORAGE_MODE
+        value: memory
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
