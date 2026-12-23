@@ -8,6 +8,7 @@ export class DispatchWorker {
   private loopPromise: Promise<void> | null = null;
   private offerSweeper: NodeJS.Timeout | null = null;
   private offlineSweeper: NodeJS.Timeout | null = null;
+  private readyOrderSweeper: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly infra: Infrastructure,
@@ -38,6 +39,14 @@ export class DispatchWorker {
       });
     }, this.config.offlineSweeperIntervalMs);
     this.offlineSweeper.unref();
+
+    this.readyOrderSweeper = setInterval(() => {
+      if (!this.running) return;
+      this.dispatch.sweepUnassignedReadyOrders('RETRY_NO_RIDER', false).catch((err) => {
+        this.logger.error('ready order sweeper error', err);
+      });
+    }, this.config.readyOrderSweeperIntervalMs);
+    this.readyOrderSweeper.unref();
   }
 
   private async consumeLoop(): Promise<void> {
@@ -62,6 +71,10 @@ export class DispatchWorker {
     if (this.offlineSweeper) {
       clearInterval(this.offlineSweeper);
       this.offlineSweeper = null;
+    }
+    if (this.readyOrderSweeper) {
+      clearInterval(this.readyOrderSweeper);
+      this.readyOrderSweeper = null;
     }
     if (this.loopPromise) {
       await Promise.race([

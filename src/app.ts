@@ -218,7 +218,7 @@ export async function buildApp(config: AppConfig, infra: Infrastructure): Promis
   const tracking = new TrackingHub(infra.pubsub);
   const auth = new AuthService(infra, config);
   const dispatch = new DispatchService(infra, config, tracking);
-  const riders = new RiderService(infra, config, tracking);
+  const riders = new RiderService(infra, config, tracking, dispatch);
   const orders = new OrderService(infra, dispatch, tracking);
   const payments = new PaymentService(infra, config, tracking);
   const support = new SupportService(infra, config);

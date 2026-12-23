@@ -662,10 +662,13 @@ export function renderDemoPage(config: DemoPageConfig): string {
       <section class="card">
         <div class="card-header">
           <div class="card-title"><span class="role-tag tag-rest">Restaurant</span> Order Prep & Dispatch Trigger</div>
-          <button class="btn btn-sm" id="btnRestListOrders" disabled>List Orders</button>
+          <div class="row" style="gap:6px;">
+            <span class="badge" id="restSseBadge">Stream Off</span>
+            <button class="btn btn-sm" id="btnRestListOrders" disabled>List Orders</button>
+          </div>
         </div>
         <div class="card-body">
-          <div class="helper">Uses the active restaurant's JWT automatically. Try clicking <strong>Accept</strong> before paying to verify the payment gate.</div>
+          <div class="helper">Streams live incoming orders via <code class="mono">/api/restaurants/:id/stream</code>. Try clicking <strong>Accept</strong> before paying to verify the payment gate.</div>
           <div class="row">
             <button class="btn btn-amber" id="btnRestAccept" disabled>Accept (ACCEPTED)</button>
             <button class="btn btn-green" id="btnRestReady" disabled>Mark Ready (READY → Dispatch)</button>
@@ -673,6 +676,15 @@ export function renderDemoPage(config: DemoPageConfig): string {
           </div>
           <div class="summary-box" id="restSummary">
             <div class="empty">No restaurant order selected yet.</div>
+          </div>
+          <div>
+            <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+              <span class="helper" style="font-weight:700;text-transform:uppercase;">Live Restaurant Queue (selected restaurant)</span>
+              <span class="helper" id="restOrderCountBadge">0 orders</span>
+            </div>
+            <div class="scroll-list" id="restOrderList" style="max-height:200px;">
+              <div class="empty">Seed actors or create orders to see all incoming restaurant orders live.</div>
+            </div>
           </div>
         </div>
       </section>
@@ -807,6 +819,8 @@ export function renderDemoPage(config: DemoPageConfig): string {
       offers: [],      // flattened offers with riderId/riderToken/riderLabel
       sse: null,
       sseOrderId: null,
+      restSse: null,
+      restSseId: null,
       pollTimer: null,
       moveTimer: null,
       lastCreatePayload: null,
@@ -1095,13 +1109,126 @@ export function renderDemoPage(config: DemoPageConfig): string {
       state.orders.set(order.id, merged);
       if (!state.activeOrderId) state.activeOrderId = order.id;
       populateSelectors();
+      renderRestaurantOrders();
       if (state.activeOrderId === order.id) renderOrderSummary();
+    }
+
+    function renderRestaurantOrders() {
+      const rest = getSelectedRestaurant();
+      const list = $('restOrderList');
+      const badge = $('restOrderCountBadge');
+      if (!rest) {
+        badge.textContent = '0 orders';
+        list.innerHTML = '<div class="empty">Seed actors or select a restaurant to stream its incoming orders.</div>';
+        return;
+      }
+      const orders = Array.from(state.orders.values())
+        .filter((o) => o.restaurant_id === rest.id)
+        .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+      badge.textContent = orders.length + (orders.length === 1 ? ' order' : ' orders');
+      if (!orders.length) {
+        list.innerHTML = '<div class="empty">No orders for ' + esc(rest.name) + ' yet.</div>';
+        return;
+      }
+
+      list.innerHTML = orders.map((o) => {
+        const payCls = o.payment_status === 'PAID' ? 'b-green' : o.payment_status === 'FAILED' ? 'b-red' : 'b-amber';
+        const isTerminal = o.status === 'DELIVERED' || o.status === 'CANCELLED';
+        const isActive = state.activeOrderId === o.id;
+        return (
+          '<div class="offer-item" style="background:' + (isActive ? '#fffbeb' : '#fafbfc') + ';border-color:' + (isActive ? '#f59e0b' : 'var(--border)') + ';">' +
+            '<div class="row" style="justify-content:space-between;">' +
+              '<span class="mono" style="font-weight:700;">#' + shortId(o.id) + ' · ₹' + esc(o.total) + '</span>' +
+              '<span class="row" style="gap:4px;">' +
+                '<span class="badge b-blue">' + esc(o.status) + '</span>' +
+                '<span class="badge ' + payCls + '">' + esc(o.payment_status) + '</span>' +
+              '</span>' +
+            '</div>' +
+            '<div class="helper">' +
+              'Rider: <span class="mono">' + (o.rider_id ? shortId(o.rider_id) : 'Unassigned') + '</span>' +
+            '</div>' +
+            '<div class="row">' +
+              '<button class="btn btn-sm" data-rest-act="focus" data-oid="' + esc(o.id) + '">Focus</button>' +
+              (o.status === 'PLACED' ? '<button class="btn btn-amber btn-sm" data-rest-act="ACCEPTED" data-oid="' + esc(o.id) + '">Accept</button>' : '') +
+              (o.status === 'ACCEPTED' ? '<button class="btn btn-green btn-sm" data-rest-act="READY" data-oid="' + esc(o.id) + '">Mark Ready</button>' : '') +
+              (!isTerminal ? '<button class="btn btn-danger-outline btn-sm" data-rest-act="CANCELLED" data-oid="' + esc(o.id) + '">Cancel</button>' : '') +
+            '</div>' +
+          '</div>'
+        );
+      }).join('');
+
+      list.querySelectorAll('button[data-rest-act]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const act = btn.dataset.restAct;
+          const oid = btn.dataset.oid;
+          if (!oid) return;
+          if (act === 'focus') {
+            selectActiveOrder(oid);
+            return;
+          }
+          await transitionOrder(act, 'restaurant', oid);
+        });
+      });
+    }
+
+    function disconnectRestaurantSse() {
+      if (state.restSse) {
+        state.restSse.close();
+        state.restSse = null;
+      }
+      state.restSseId = null;
+      $('restSseBadge').className = 'badge';
+      $('restSseBadge').textContent = 'Stream Off';
+    }
+
+    function connectRestaurantSse() {
+      const rest = getSelectedRestaurant();
+      if (!rest) {
+        disconnectRestaurantSse();
+        renderRestaurantOrders();
+        return;
+      }
+      if (state.restSse && state.restSseId === rest.id) return;
+      disconnectRestaurantSse();
+      state.restSseId = rest.id;
+
+      const url = '/api/restaurants/' + encodeURIComponent(rest.id) + '/stream?token=' + encodeURIComponent(rest.token);
+      const es = new EventSource(url);
+      state.restSse = es;
+      $('restSseBadge').className = 'badge b-amber';
+      $('restSseBadge').textContent = 'Connecting...';
+
+      es.onopen = () => {
+        $('restSseBadge').className = 'badge b-green';
+        $('restSseBadge').textContent = 'Live';
+      };
+      es.onerror = () => {
+        $('restSseBadge').className = 'badge b-red';
+        $('restSseBadge').textContent = 'Reconnecting...';
+      };
+
+      const restEvents = ['snapshot', 'order.created', 'payment.succeeded', 'payment.failed', 'order.status', 'rider.assigned', 'order.delivered', 'order.cancelled'];
+      restEvents.forEach((evName) => {
+        es.addEventListener(evName, (ev) => {
+          let parsed = null;
+          try { parsed = JSON.parse(ev.data); } catch { return; }
+          const d = parsed?.data;
+          if (!d) return;
+          if (evName === 'snapshot' && Array.isArray(d.orders)) {
+            d.orders.forEach((o) => upsertOrder(o));
+            renderRestaurantOrders();
+          } else if (d.order) {
+            upsertOrder(d.order);
+          }
+        });
+      });
     }
 
     function selectActiveOrder(orderId) {
       state.activeOrderId = orderId || null;
       $('selOrder').value = orderId || '';
       renderOrderSummary();
+      renderRestaurantOrders();
       syncButtons();
       if (orderId) connectSse(orderId);
       else disconnectSse();
@@ -1357,6 +1484,8 @@ export function renderDemoPage(config: DemoPageConfig): string {
       await refreshRidersMeta(true);
       syncRiderInputsFromSelected();
       await refreshStatusBar();
+      connectRestaurantSse();
+      renderRestaurantOrders();
       startOfferPolling();
       toast('Seeded 3 riders, 2 restaurants, and 2 customers — ready to test!', 'ok');
       return true;
@@ -1472,8 +1601,8 @@ export function renderDemoPage(config: DemoPageConfig): string {
       syncButtons();
     }
 
-    async function transitionOrder(status, role) {
-      const order = getActiveOrder();
+    async function transitionOrder(status, role, targetOrderId) {
+      const order = targetOrderId ? state.orders.get(targetOrderId) : getActiveOrder();
       if (!order) return;
       let token = null;
       if (role === 'customer') token = getSelectedCustomer()?.token;
@@ -1744,7 +1873,7 @@ export function renderDemoPage(config: DemoPageConfig): string {
     $('btnRiderDeliver').onclick = () => transitionOrder('DELIVERED', 'rider');
 
     $('selCustomer').onchange = () => { syncButtons(); if (state.activeOrderId) { disconnectSse(); connectSse(state.activeOrderId); } };
-    $('selRestaurant').onchange = () => { syncButtons(); drawMap(); };
+    $('selRestaurant').onchange = () => { syncButtons(); connectRestaurantSse(); renderRestaurantOrders(); drawMap(); };
     $('selRider').onchange = () => { syncRiderInputsFromSelected(); syncButtons(); drawMap(); };
     $('selOrder').onchange = () => selectActiveOrder($('selOrder').value);
 

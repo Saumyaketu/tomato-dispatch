@@ -439,4 +439,92 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
       await tightInfra.close();
     }
   });
+
+  it('streams all incoming multi-orders and payment updates live to the restaurant SSE endpoint', async () => {
+    const actors = await postJson<{
+      riders: Array<{ id: string; token: string }>;
+      restaurants: Array<{ id: string; token: string }>;
+      customers: Array<{ id: string; token: string }>;
+    }>('/api/eval/actors', {
+      riders: 1,
+      restaurants: 1,
+      customers: 1,
+      near: { lat: 12.9716, lng: 77.5946 },
+    });
+    assert.equal(actors.status, 200);
+    const restaurant = actors.data.restaurants[0]!;
+    const customer = actors.data.customers[0]!;
+
+    // Customer cannot access restaurant stream
+    const forbiddenStream = await fetch(
+      `${baseUrl}/api/restaurants/${restaurant.id}/stream?token=${customer.token}`
+    );
+    assert.equal(forbiddenStream.status, 403);
+
+    const abort = new AbortController();
+    const streamRes = await fetch(
+      `${baseUrl}/api/restaurants/${restaurant.id}/stream?token=${restaurant.token}`,
+      { signal: abort.signal }
+    );
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.headers.get('content-type')?.includes('text/event-stream'));
+
+    const reader = streamRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const pump = (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // aborted on cleanup
+      }
+    })();
+
+    // Send 2 distinct orders from the same customer back-to-back
+    const [o1, o2] = await Promise.all([
+      postJson<{ id: string; total: number }>(
+        '/api/orders',
+        { restaurant_id: restaurant.id, items: [{ name: 'Paneer Tikka', quantity: 1, price: 220 }] },
+        { token: customer.token, headers: { 'Idempotency-Key': `multi-1-${generateId()}` } }
+      ),
+      postJson<{ id: string; total: number }>(
+        '/api/orders',
+        { restaurant_id: restaurant.id, items: [{ name: 'Naan', quantity: 2, price: 60 }] },
+        { token: customer.token, headers: { 'Idempotency-Key': `multi-2-${generateId()}` } }
+      ),
+    ]);
+    assert.equal(o1.status, 201);
+    assert.equal(o2.status, 201);
+    assert.notEqual(o1.data.id, o2.data.id);
+
+    // Pay for first order via webhook
+    const payBody = JSON.stringify({
+      id: `evt_multi_${generateId()}`,
+      type: 'payment.succeeded',
+      data: { order_id: o1.data.id, amount: o1.data.total },
+    });
+    const payRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature': signWebhookPayload(webhookSecret, payBody, Math.floor(Date.now() / 1000)),
+      },
+      body: payBody,
+    });
+    assert.equal(payRes.status, 200);
+
+    await new Promise((r) => setTimeout(r, 80));
+    abort.abort();
+    await pump;
+
+    assert.ok(buffer.includes('event: snapshot'));
+    assert.ok(buffer.includes('event: order.created'));
+    assert.ok(buffer.includes('event: payment.succeeded'));
+    assert.ok(buffer.includes(o1.data.id));
+    assert.ok(buffer.includes(o2.data.id));
+  });
 });

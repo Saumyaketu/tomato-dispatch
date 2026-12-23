@@ -186,6 +186,7 @@ export interface DispatchJob {
 export interface TrackingEvent {
   event:
     | 'snapshot'
+    | 'order.created'
     | 'order.status'
     | 'payment.succeeded'
     | 'payment.failed'

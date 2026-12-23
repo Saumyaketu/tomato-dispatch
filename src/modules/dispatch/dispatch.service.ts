@@ -27,6 +27,8 @@ interface ScoredCandidate {
 }
 
 export class DispatchService {
+  private readonly scheduledRetryUntilMs = new Map<string, number>();
+
   constructor(
     private readonly infra: Infrastructure,
     private readonly config: AppConfig,
@@ -66,6 +68,11 @@ export class DispatchService {
     delayMs = 0
   ): Promise<void> {
     const nowMs = Date.now();
+    if (delayMs > 0) {
+      this.scheduledRetryUntilMs.set(orderId, nowMs + delayMs + 500);
+    } else {
+      this.scheduledRetryUntilMs.delete(orderId);
+    }
     await this.infra.queue.enqueue({
       id: generateId(),
       order_id: orderId,
@@ -77,6 +84,41 @@ export class DispatchService {
   }
 
   /**
+   * Re-enqueues unassigned READY orders that have no active pending offer,
+   * preventing orders from staying stranded after retry exhaustion or supply drops.
+   */
+  async sweepUnassignedReadyOrders(
+    reason: DispatchJob['reason'] = 'RETRY_NO_RIDER',
+    force = false
+  ): Promise<number> {
+    const nowMs = Date.now();
+    const readyOrders = await this.infra.store.listOrders({ statuses: ['READY'] });
+    let enqueued = 0;
+
+    for (const order of readyOrders) {
+      if (order.rider_id !== null) {
+        this.scheduledRetryUntilMs.delete(order.id);
+        continue;
+      }
+      const hasPending = await this.infra.store.hasPendingOfferForOrder(order.id, nowMs);
+      if (hasPending) continue;
+
+      if (!force) {
+        const retryUntil = this.scheduledRetryUntilMs.get(order.id) ?? 0;
+        if (retryUntil > nowMs) continue;
+
+        const readyAtMs = order.ready_at ? Date.parse(order.ready_at) : 0;
+        if (readyAtMs > 0 && nowMs - readyAtMs < 500) continue;
+      }
+
+      const attempt = force ? 1 : this.config.dispatchMaxRetryAttempts;
+      await this.enqueueOrder(order.id, reason, attempt, 0);
+      enqueued++;
+    }
+    return enqueued;
+  }
+
+  /**
    * Executes one queued dispatch job off the HTTP request path.
    * Selects the best available rider within radius considering:
    *   1. Distance to restaurant pickup
@@ -85,6 +127,7 @@ export class DispatchService {
    *   4. Bonus: Surge-aware radius expansion and aging order priority
    */
   async processDispatchJob(job: DispatchJob): Promise<DispatchOffer | null> {
+    this.scheduledRetryUntilMs.delete(job.order_id);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -337,6 +380,21 @@ export class DispatchService {
       eta_seconds: result.order.eta_seconds,
       distance_remaining_km: result.order.distance_remaining_km,
     });
+    await this.tracking.publishToRestaurant(
+      result.order.restaurant_id,
+      'rider.assigned',
+      result.order.id,
+      {
+        rider_id: result.rider.id,
+        rider_name: result.rider.name,
+        offer_id: result.offer.id,
+        is_batched: result.offer.is_batched,
+        batch_id: result.order.batch_id,
+        eta_seconds: result.order.eta_seconds,
+        distance_remaining_km: result.order.distance_remaining_km,
+        order: result.order,
+      }
+    );
 
     return {
       offer_id: result.offer.id,

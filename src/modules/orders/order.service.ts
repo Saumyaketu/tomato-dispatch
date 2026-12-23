@@ -165,6 +165,12 @@ export class OrderService {
         status: result.order.status,
         payment_status: result.order.payment_status,
       });
+      await this.tracking.publishToRestaurant(
+        result.order.restaurant_id,
+        'order.created',
+        result.order.id,
+        { order: result.order }
+      );
     }
 
     return { order: result.order, replayed: result.replayed };
@@ -190,6 +196,20 @@ export class OrderService {
       ? await this.infra.locations.getRiderLocation(order.rider_id)
       : null;
     return { ...order, rider_location: riderLocation };
+  }
+
+  async listRestaurantOrdersForStream(actor: AuthContext, restaurantId: string): Promise<Order[]> {
+    const restaurant = await this.infra.store.getRestaurantById(restaurantId);
+    if (!restaurant) {
+      throw Errors.notFound('RESTAURANT_NOT_FOUND', `Restaurant ${restaurantId} not found`);
+    }
+    if (
+      actor.role !== 'admin' &&
+      !(actor.role === 'restaurant' && actor.restaurantId === restaurantId)
+    ) {
+      throw Errors.forbidden('FORBIDDEN', 'You do not have access to this restaurant order stream');
+    }
+    return this.infra.store.listOrders({ restaurant_id: restaurantId });
   }
 
   async listOrders(actor: AuthContext): Promise<Order[]> {
@@ -272,6 +292,11 @@ export class OrderService {
     // Crucial architectural rule: dispatch runs asynchronously on the queue, NEVER inline in HTTP!
     if (updated.status === 'READY' && !updated.rider_id) {
       await this.dispatch.enqueueOrder(updated.id, 'ORDER_READY', 1, 0);
+    } else if (
+      (updated.status === 'DELIVERED' || updated.status === 'CANCELLED') &&
+      (res.releasedRiderId || res.cancelledOfferIds.length > 0)
+    ) {
+      await this.dispatch.sweepUnassignedReadyOrders('ORDER_CANCELLED_RECHECK', true);
     }
 
     const eventName =
@@ -287,6 +312,14 @@ export class OrderService {
       rider_id: updated.rider_id,
       eta_seconds: updated.eta_seconds,
       ...(params.reason ? { reason: params.reason } : {}),
+    });
+    await this.tracking.publishToRestaurant(updated.restaurant_id, eventName, updated.id, {
+      status: updated.status,
+      payment_status: updated.payment_status,
+      rider_id: updated.rider_id,
+      eta_seconds: updated.eta_seconds,
+      ...(params.reason ? { reason: params.reason } : {}),
+      order: updated,
     });
 
     return updated;

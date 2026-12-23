@@ -383,4 +383,81 @@ describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
       await infra.close();
     }
   });
+
+  it('recovers stranded READY orders after retry exhaustion via sweeper and supply rechecks', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+      offerTimeoutSeconds: 30,
+      riderOfflineSeconds: 60,
+      dispatchWorkerPollMs: 15,
+      offerSweeperIntervalMs: 100,
+      readyOrderSweeperIntervalMs: 80,
+      dispatchMaxRetryAttempts: 2,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+    ctx.worker.start();
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 1,
+      });
+      const riderId = actors.riders[0]!.id;
+      const restLoc = (await ctx.infra.store.getRestaurantById(actors.restaurants[0]!.id))!.location;
+      const cust = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.customers[0]!.token));
+      const rest = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.restaurants[0]!.token));
+
+      // Take the only rider offline before creating READY order
+      await ctx.riders.sweepOfflineRiders(Date.now() + 120_000);
+      assert.equal((await ctx.infra.store.getRiderById(riderId))!.online, false);
+
+      const { order } = await ctx.orders.createOrder({
+        actor: cust,
+        idempotencyKey: `strand-${generateId()}`,
+        input: { restaurant_id: actors.restaurants[0]!.id, total: 180 },
+      });
+      const body = JSON.stringify({
+        id: `evt_strand_${generateId()}`,
+        type: 'payment.succeeded',
+        data: { order_id: order.id, amount: 180 },
+      });
+      await ctx.payments.handleWebhook({
+        rawBody: body,
+        signatureHeader: signWebhookPayload(config.paymentWebhookSecret, body, Math.floor(Date.now() / 1000)),
+      });
+      await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'ACCEPTED' });
+      await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'READY' });
+
+      // Wait well past initial 2-attempt retry exhaustion while rider is still offline
+      await new Promise((r) => setTimeout(r, 1200));
+      assert.equal((await ctx.dispatch.getOffersForRider(riderId)).length, 0);
+
+      // Rider comes back online via location ping -> stranded READY order must be dispatched automatically
+      await ctx.riders.ingestLocationPing({
+        riderId,
+        lat: restLoc.lat + 0.0004,
+        lng: restLoc.lng + 0.0004,
+      });
+
+      let offers = await ctx.dispatch.getOffersForRider(riderId);
+      const deadline = Date.now() + 1500;
+      while (offers.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+        offers = await ctx.dispatch.getOffersForRider(riderId);
+      }
+      assert.equal(offers.length, 1, 'Stranded READY order must be offered once rider returns online');
+      assert.equal(offers[0]!.order_id, order.id);
+    } finally {
+      await ctx.worker.stop();
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
 });

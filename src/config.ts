@@ -35,6 +35,7 @@ export interface AppConfig {
   dispatchWorkerPollMs: number;
   offerSweeperIntervalMs: number;
   offlineSweeperIntervalMs: number;
+  readyOrderSweeperIntervalMs: number;
   dispatchMaxRetryAttempts: number;
   batchPickupRadiusKm: number;
   batchMaxDetourKm: number;
@@ -89,6 +90,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dispatchWorkerPollMs: parseNum(process.env.DISPATCH_WORKER_POLL_MS, 50),
     offerSweeperIntervalMs: parseNum(process.env.OFFER_SWEEPER_INTERVAL_MS, 1000),
     offlineSweeperIntervalMs: parseNum(process.env.OFFLINE_SWEEPER_INTERVAL_MS, 5000),
+    readyOrderSweeperIntervalMs: parseNum(process.env.READY_ORDER_SWEEPER_INTERVAL_MS, 2000),
     dispatchMaxRetryAttempts: parseNum(process.env.DISPATCH_MAX_RETRY_ATTEMPTS, 12),
     batchPickupRadiusKm: parseNum(process.env.BATCH_PICKUP_RADIUS_KM, 1.0),
     batchMaxDetourKm: parseNum(process.env.BATCH_MAX_DETOUR_KM, 2.5),

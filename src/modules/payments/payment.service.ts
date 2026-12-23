@@ -97,6 +97,17 @@ export class PaymentService {
         payment_status: result.order.payment_status,
         amount: eventPayload.data.amount,
       });
+      await this.tracking.publishToRestaurant(
+        result.order.restaurant_id,
+        eventPayload.type,
+        result.order.id,
+        {
+          event_id: eventPayload.id,
+          payment_status: result.order.payment_status,
+          amount: eventPayload.data.amount,
+          order: result.order,
+        }
+      );
     }
 
     return {

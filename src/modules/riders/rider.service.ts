@@ -3,13 +3,15 @@ import type { Infrastructure } from '../../infra/interfaces.js';
 import type { Rider, RiderLocationSnapshot } from '../../types/domain.js';
 import { Errors } from '../../utils/errors.js';
 import { calculateEtaSeconds, haversineKm, round3 } from '../../utils/geo.js';
+import type { DispatchService } from '../dispatch/dispatch.service.js';
 import type { TrackingHub } from '../tracking/tracking.hub.js';
 
 export class RiderService {
   constructor(
     private readonly infra: Infrastructure,
     private readonly config: AppConfig,
-    private readonly tracking: TrackingHub
+    private readonly tracking: TrackingHub,
+    private readonly dispatch?: DispatchService
   ) {}
 
   async getRider(riderId: string): Promise<Rider & { location: RiderLocationSnapshot | null }> {
@@ -39,6 +41,9 @@ export class RiderService {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
+    const prevRider = await this.infra.store.getRiderById(params.riderId);
+    const wasOffline = Boolean(prevRider && !prevRider.online);
+
     const updatedRider = await this.infra.store.updateRiderPing(
       params.riderId,
       { lat: params.lat, lng: params.lng },
@@ -61,6 +66,10 @@ export class RiderService {
     };
 
     await this.infra.locations.upsertRiderLocation(snapshot);
+
+    if (wasOffline && this.dispatch) {
+      await this.dispatch.sweepUnassignedReadyOrders('RETRY_NO_RIDER', true);
+    }
 
     // Broadcast updated location + recomputed ETA to every active order assigned to this rider.
     const activeOrders = await this.infra.store.listOrders({
