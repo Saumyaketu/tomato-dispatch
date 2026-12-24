@@ -5,6 +5,8 @@ import { Errors } from '../../utils/errors.js';
 import type { AuthContext } from '../auth/auth.service.js';
 import { SupportTools, type ToolCallTrace } from './support.tools.js';
 
+const LLM_REQUEST_TIMEOUT_MS = 8_000;
+
 export interface SupportAskResponse {
   order_id: string | null;
   answer: string;
@@ -92,31 +94,23 @@ export class SupportService {
     const { classification, trace: delayTrace } = await this.tools.classifyDelayReason(order.id);
     const toolCalls = [snapshotTrace, dispatchTrace, riderTrace, delayTrace];
 
-    // Optional LLM synthesis using strictly tool-returned facts.
-    if (this.config.openaiApiKey) {
-      const llmAnswer = await this.tryOpenAiSynthesis(params.question, toolCalls);
-      if (llmAnswer) {
-        return {
-          order_id: order.id,
-          answer: llmAnswer,
-          grounded_status: order.status,
-          delay_classification: classification,
-          tool_calls: toolCalls,
-          mode: 'llm_tool_calling',
-        };
-      }
-    } else if (this.config.geminiApiKey) {
-      const llmAnswer = await this.tryGeminiSynthesis(params.question, toolCalls);
-      if (llmAnswer) {
-        return {
-          order_id: order.id,
-          answer: llmAnswer,
-          grounded_status: order.status,
-          delay_classification: classification,
-          tool_calls: toolCalls,
-          mode: 'llm_tool_calling',
-        };
-      }
+    // Optional LLM synthesis using strictly tool-returned facts (Gemini -> OpenAI -> deterministic).
+    let llmAnswer: string | null = null;
+    if (this.config.geminiApiKey) {
+      llmAnswer = await this.tryGeminiSynthesis(params.question, toolCalls);
+    }
+    if (!llmAnswer && this.config.openaiApiKey) {
+      llmAnswer = await this.tryOpenAiSynthesis(params.question, toolCalls);
+    }
+    if (llmAnswer) {
+      return {
+        order_id: order.id,
+        answer: llmAnswer,
+        grounded_status: order.status,
+        delay_classification: classification,
+        tool_calls: toolCalls,
+        mode: 'llm_tool_calling',
+      };
     }
 
     const answer = this.buildGroundedAnswer(params.question, order.id, toolCalls, classification);
@@ -205,6 +199,7 @@ export class SupportService {
     try {
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
+        signal: AbortSignal.timeout(LLM_REQUEST_TIMEOUT_MS),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.config.openaiApiKey}`,
@@ -243,6 +238,7 @@ export class SupportService {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${this.config.geminiModel}:generateContent?key=${this.config.geminiApiKey}`;
       const res = await fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(LLM_REQUEST_TIMEOUT_MS),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [

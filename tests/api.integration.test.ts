@@ -3,6 +3,7 @@ import { after, before, describe, it } from 'node:test';
 import { buildApp, type AppContext } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { createInfrastructure } from '../src/infra/factory.js';
+import { SupportTools } from '../src/modules/support/support.tools.js';
 import { generateId, signWebhookPayload } from '../src/utils/crypto.js';
 
 describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
@@ -620,6 +621,218 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
     } finally {
       await tightCtx.app.close();
       await tightInfra.close();
+    }
+  });
+
+  it('defaults to Gemini and falls back to OpenAI (with fetch timeout signals) and then deterministic support (M7)', async () => {
+    const llmConfig = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+      geminiApiKey: 'gem-test-key',
+      openaiApiKey: 'sk-test-openai',
+    });
+    const llmInfra = await createInfrastructure(llmConfig);
+    const llmCtx = await buildApp(llmConfig, llmInfra);
+    const originalFetch = globalThis.fetch;
+
+    try {
+      const actors = await llmCtx.auth.createEvalActors({
+        riders: 0,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const cust = await llmCtx.auth.resolveContext(llmCtx.auth.verifyToken(actors.customers[0]!.token));
+      const { order } = await llmCtx.orders.createOrder({
+        actor: cust,
+        idempotencyKey: `llm-fb-${generateId()}`,
+        input: { restaurant_id: actors.restaurants[0]!.id, total: 140 },
+      });
+
+      const seenUrls: string[] = [];
+      let seenSignals = 0;
+      let openaiShouldFail = false;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        seenUrls.push(url);
+        if (init?.signal instanceof AbortSignal) seenSignals++;
+
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return new Response('upstream error', { status: 503 });
+        }
+        if (url.includes('api.openai.com')) {
+          if (openaiShouldFail) {
+            throw new DOMException('Timed out', 'TimeoutError');
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: `Order ${order.id} is PLACED (OpenAI)` } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const res1 = await llmCtx.support.ask({
+        actor: cust,
+        orderId: order.id,
+        question: 'Where is my order?',
+      });
+      assert.equal(res1.mode, 'llm_tool_calling');
+      assert.ok(res1.answer.includes('OpenAI'));
+      assert.equal(seenUrls.length, 2);
+      assert.ok(seenUrls[0]!.includes('generativelanguage.googleapis.com'));
+      assert.ok(seenUrls[1]!.includes('api.openai.com'));
+      assert.equal(seenSignals, 2, 'Both Gemini and OpenAI fetches must include AbortSignal');
+
+      openaiShouldFail = true;
+      const res2 = await llmCtx.support.ask({
+        actor: cust,
+        orderId: order.id,
+        question: 'Where is my order?',
+      });
+      assert.equal(res2.mode, 'tool_grounded_deterministic');
+      assert.ok(res2.answer.includes('PLACED'));
+    } finally {
+      globalThis.fetch = originalFetch;
+      await llmCtx.app.close();
+      await llmInfra.close();
+    }
+  });
+
+  it('attributes slow kitchen prep to RESTAURANT_PREP_DELAY instead of TRAFFIC_OR_LONG_DISTANCE after pickup (M7)', async () => {
+    const cfg = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      prepDelayThresholdSeconds: 600,
+      deliveryDelayThresholdSeconds: 1200,
+    });
+    const infra = await createInfrastructure(cfg);
+    const tools = new SupportTools(infra, cfg);
+
+    try {
+      const nowMs = Date.now();
+      await infra.store.createUser({
+        id: 'u-r1',
+        email: 'r1@t.live',
+        name: 'Rider 1',
+        role: 'rider',
+        password_hash: 'x:y',
+        created_at: new Date(nowMs).toISOString(),
+      });
+      await infra.store.createRider({
+        id: 'rider-1',
+        user_id: 'u-r1',
+        name: 'Rider 1',
+        capacity: 2,
+        active_load: 1,
+        online: true,
+        last_location: { lat: 12.9716, lng: 77.5946 },
+        last_ping_at: new Date(nowMs).toISOString(),
+        last_ping_ms: nowMs,
+        created_at: new Date(nowMs).toISOString(),
+      });
+      await infra.locations.upsertRiderLocation({
+        rider_id: 'rider-1',
+        lat: 12.9716,
+        lng: 77.5946,
+        updated_at: new Date(nowMs).toISOString(),
+        updated_at_ms: nowMs,
+      });
+
+      // Order waited 25 min in kitchen prep, was picked up only 30s ago -> prep delay, not traffic.
+      await infra.store.createOrderIdempotent({
+        scope: 'test',
+        key: 'k1',
+        requestHash: 'h1',
+        order: {
+          id: 'ord-prep-delay',
+          customer_id: 'c1',
+          restaurant_id: 'rest1',
+          rider_id: 'rider-1',
+          status: 'PICKED_UP',
+          payment_status: 'PAID',
+          items: [],
+          subtotal: 100,
+          surge_fee: 0,
+          surge_multiplier: 1,
+          total: 100,
+          pickup_location: { lat: 12.9716, lng: 77.5946 },
+          dropoff_location: { lat: 12.9816, lng: 77.6046 },
+          batch_id: null,
+          eta_seconds: 300,
+          distance_remaining_km: 1.5,
+          idempotency_key: 'k1',
+          idempotency_hash: 'h1',
+          placed_at: new Date(nowMs - 1550_000).toISOString(),
+          paid_at: new Date(nowMs - 1540_000).toISOString(),
+          accepted_at: new Date(nowMs - 1530_000).toISOString(),
+          ready_at: new Date(nowMs - 60_000).toISOString(),
+          assigned_at: new Date(nowMs - 45_000).toISOString(),
+          picked_up_at: new Date(nowMs - 30_000).toISOString(),
+          delivered_at: null,
+          cancelled_at: null,
+          cancellation_reason: null,
+          status_history: [],
+          created_at: new Date(nowMs - 1550_000).toISOString(),
+          updated_at: new Date(nowMs - 30_000).toISOString(),
+        },
+      });
+
+      const prepRes = await tools.classifyDelayReason('ord-prep-delay');
+      assert.equal(prepRes.classification.category, 'RESTAURANT_PREP_DELAY');
+      assert.equal(prepRes.classification.is_delayed, true);
+
+      // Order had fast prep (2 min) but has been out for delivery for 25 min -> traffic/distance delay.
+      await infra.store.createOrderIdempotent({
+        scope: 'test',
+        key: 'k2',
+        requestHash: 'h2',
+        order: {
+          id: 'ord-traffic-delay',
+          customer_id: 'c1',
+          restaurant_id: 'rest1',
+          rider_id: 'rider-1',
+          status: 'PICKED_UP',
+          payment_status: 'PAID',
+          items: [],
+          subtotal: 100,
+          surge_fee: 0,
+          surge_multiplier: 1,
+          total: 100,
+          pickup_location: { lat: 12.9716, lng: 77.5946 },
+          dropoff_location: { lat: 12.9816, lng: 77.6046 },
+          batch_id: null,
+          eta_seconds: 900,
+          distance_remaining_km: 5.5,
+          idempotency_key: 'k2',
+          idempotency_hash: 'h2',
+          placed_at: new Date(nowMs - 1650_000).toISOString(),
+          paid_at: new Date(nowMs - 1640_000).toISOString(),
+          accepted_at: new Date(nowMs - 1630_000).toISOString(),
+          ready_at: new Date(nowMs - 1510_000).toISOString(),
+          assigned_at: new Date(nowMs - 1505_000).toISOString(),
+          picked_up_at: new Date(nowMs - 1500_000).toISOString(),
+          delivered_at: null,
+          cancelled_at: null,
+          cancellation_reason: null,
+          status_history: [],
+          created_at: new Date(nowMs - 1650_000).toISOString(),
+          updated_at: new Date(nowMs - 1500_000).toISOString(),
+        },
+      });
+
+      const trafficRes = await tools.classifyDelayReason('ord-traffic-delay');
+      assert.equal(trafficRes.classification.category, 'TRAFFIC_OR_LONG_DISTANCE');
+      assert.equal(trafficRes.classification.is_delayed, true);
+    } finally {
+      await infra.close();
     }
   });
 });

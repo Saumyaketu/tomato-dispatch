@@ -163,6 +163,14 @@ export class SupportTools {
       ? Math.round((nowMs - Date.parse(order.accepted_at)) / 1000)
       : 0;
     const readyAgeSec = order.ready_at ? Math.round((nowMs - Date.parse(order.ready_at)) / 1000) : 0;
+    const prepDurationSec =
+      order.accepted_at && order.ready_at
+        ? Math.max(0, Math.round((Date.parse(order.ready_at) - Date.parse(order.accepted_at)) / 1000))
+        : acceptedAgeSec;
+    const deliveryStartIso = order.picked_up_at ?? order.assigned_at;
+    const deliveryElapsedSec = deliveryStartIso
+      ? Math.max(0, Math.round((nowMs - Date.parse(deliveryStartIso)) / 1000))
+      : 0;
 
     let category: DelayCategory = 'ON_TRACK';
     let confidence: DelayClassification['confidence'] = 'high';
@@ -211,20 +219,34 @@ export class SupportTools {
         confidence = 'high';
         summary = 'The assigned rider has gone offline or their GPS heartbeat is stale.';
         evidence.push(`rider_online=${rider?.online ?? false}`, `ping_age_seconds=${pingAgeSec ?? 'unknown'}`);
-      } else if (order.batch_id && placedAgeSec > this.config.deliveryDelayThresholdSeconds * 0.7) {
+      } else if (order.batch_id && deliveryElapsedSec > this.config.deliveryDelayThresholdSeconds * 0.7) {
         category = 'RIDER_WAIT_OR_BATCH_DETOUR';
         isDelayed = true;
         confidence = 'medium';
         summary = 'Rider is carrying a batched second order on the same route, which adds stop buffer.';
-        evidence.push(`batch_id=${order.batch_id}`, `rider_load=${rider?.active_load ?? 0}/${rider?.capacity ?? 0}`);
-      } else if (placedAgeSec > this.config.deliveryDelayThresholdSeconds) {
+        evidence.push(
+          `batch_id=${order.batch_id}`,
+          `delivery_elapsed_seconds=${deliveryElapsedSec}`,
+          `rider_load=${rider?.active_load ?? 0}/${rider?.capacity ?? 0}`
+        );
+      } else if (deliveryElapsedSec > this.config.deliveryDelayThresholdSeconds) {
         category = 'TRAFFIC_OR_LONG_DISTANCE';
         isDelayed = true;
         confidence = 'medium';
         summary = 'Delivery time has exceeded target threshold, likely due to distance or traffic speed.';
         evidence.push(
+          `delivery_elapsed_seconds=${deliveryElapsedSec}`,
           `eta_seconds=${order.eta_seconds ?? 'unknown'}`,
           `distance_remaining_km=${order.distance_remaining_km ?? 'unknown'}`
+        );
+      } else if (prepDurationSec > this.config.prepDelayThresholdSeconds) {
+        category = 'RESTAURANT_PREP_DELAY';
+        isDelayed = true;
+        confidence = 'high';
+        summary = `Restaurant preparation took ${Math.round(prepDurationSec / 60)} minutes before rider pickup; rider delivery is now in progress.`;
+        evidence.push(
+          `prep_elapsed_seconds=${prepDurationSec}`,
+          `delivery_elapsed_seconds=${deliveryElapsedSec}`
         );
       }
     }
