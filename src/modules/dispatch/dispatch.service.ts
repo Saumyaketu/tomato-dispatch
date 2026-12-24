@@ -12,9 +12,11 @@ import { Errors } from '../../utils/errors.js';
 import {
   calculateEtaSeconds,
   computeBatchDetourKm,
+  computeBatchRouteDistances,
   haversineKm,
   round2,
   round3,
+  type BatchRouteOrderInput,
 } from '../../utils/geo.js';
 import type { TrackingHub } from '../tracking/tracking.hub.js';
 
@@ -456,10 +458,35 @@ export class DispatchService {
     }
 
     const loc = await this.infra.locations.getRiderLocation(riderId);
-    const toPickupKm = loc ? haversineKm(loc, order.pickup_location) : offer.distance_km;
-    const toDropoffKm = haversineKm(order.pickup_location, order.dropoff_location);
-    const totalKm = round3(toPickupKm + toDropoffKm);
-    const batchBuffer = offer.is_batched ? 180 : 0;
+    const riderPoint = loc ?? order.pickup_location;
+    const existingActive = await this.infra.store.listOrders({
+      rider_id: riderId,
+      statuses: ['READY', 'PICKED_UP'],
+    });
+    const activeOtherOrders = existingActive.filter((o) => o.id !== order.id);
+    const isBatchedAccept = offer.is_batched || activeOtherOrders.length > 0;
+    const routeOrders: BatchRouteOrderInput[] = [
+      ...activeOtherOrders.map((o) => ({
+        id: o.id,
+        status: o.status as 'READY' | 'PICKED_UP',
+        pickup_location: o.pickup_location,
+        dropoff_location: o.dropoff_location,
+      })),
+      {
+        id: order.id,
+        status: 'READY',
+        pickup_location: order.pickup_location,
+        dropoff_location: order.dropoff_location,
+      },
+    ];
+    const routeDistances = computeBatchRouteDistances(riderPoint, routeOrders);
+    const totalKm =
+      routeDistances.get(order.id) ??
+      round3(
+        (loc ? haversineKm(loc, order.pickup_location) : offer.distance_km) +
+          haversineKm(order.pickup_location, order.dropoff_location)
+      );
+    const batchBuffer = isBatchedAccept ? 180 : 0;
     const etaSeconds = calculateEtaSeconds({
       distanceKm: totalKm,
       speedKmh: loc?.speed_kmh,
@@ -508,6 +535,20 @@ export class DispatchService {
           throw Errors.conflict('RIDER_AT_CAPACITY', 'Rider is already at maximum carrying capacity');
         default:
           throw Errors.conflict(result.reason, `Cannot accept offer: ${result.reason}`);
+      }
+    }
+
+    if (activeOtherOrders.length > 0) {
+      for (const activeOrd of activeOtherOrders) {
+        const distKm = routeDistances.get(activeOrd.id);
+        if (distKm === undefined) continue;
+        const activeEta = calculateEtaSeconds({
+          distanceKm: distKm,
+          speedKmh: loc?.speed_kmh,
+          defaultSpeedKmh: this.config.avgRiderSpeedKmh,
+          bufferSeconds: (activeOrd.status === 'READY' ? 90 : 45) + 180,
+        });
+        await this.infra.store.updateOrderEta(activeOrd.id, activeEta, distKm);
       }
     }
 

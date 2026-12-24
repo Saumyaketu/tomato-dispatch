@@ -6,6 +6,8 @@ export class RedisPubSub implements IPubSub {
   private readonly pub: Redis;
   private readonly sub: Redis;
   private readonly handlers = new Map<string, Set<(event: TrackingEvent) => void>>();
+  private readonly subscribedChannels = new Set<string>();
+  private readonly channelLocks = new Map<string, Promise<void>>();
 
   constructor(redisUrl: string) {
     this.pub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
@@ -29,11 +31,29 @@ export class RedisPubSub implements IPubSub {
     });
   }
 
+  private withChannelLock<T>(channel: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.channelLocks.get(channel) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    this.channelLocks.set(channel, tail);
+    void tail.finally(() => {
+      if (this.channelLocks.get(channel) === tail) {
+        this.channelLocks.delete(channel);
+      }
+    });
+    return run;
+  }
+
   async init(): Promise<void> {
     await this.pub.ping();
   }
 
   async close(): Promise<void> {
+    this.handlers.clear();
+    this.subscribedChannels.clear();
     await Promise.allSettled([this.pub.quit(), this.sub.quit()]);
   }
 
@@ -46,18 +66,34 @@ export class RedisPubSub implements IPubSub {
     if (!set) {
       set = new Set();
       this.handlers.set(channel, set);
-      await this.sub.subscribe(channel);
     }
+    // Register handler before awaiting SUBSCRIBE so early messages are never dropped.
     set.add(handler);
+
+    await this.withChannelLock(channel, async () => {
+      const current = this.handlers.get(channel);
+      if (!this.subscribedChannels.has(channel) && current && current.size > 0) {
+        await this.sub.subscribe(channel);
+        this.subscribedChannels.add(channel);
+      }
+    });
 
     return async () => {
       const current = this.handlers.get(channel);
       if (!current) return;
       current.delete(handler);
-      if (current.size === 0) {
-        this.handlers.delete(channel);
-        await this.sub.unsubscribe(channel);
-      }
+      if (current.size > 0) return;
+
+      await this.withChannelLock(channel, async () => {
+        const latest = this.handlers.get(channel);
+        if (latest && latest.size === 0) {
+          this.handlers.delete(channel);
+          if (this.subscribedChannels.has(channel)) {
+            await this.sub.unsubscribe(channel);
+            this.subscribedChannels.delete(channel);
+          }
+        }
+      });
     };
   }
 }

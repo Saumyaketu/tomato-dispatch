@@ -100,6 +100,95 @@ export function computeBatchDetourKm(params: {
   return Math.max(0, batched - direct);
 }
 
+export interface BatchRouteOrderInput {
+  id: string;
+  status: 'READY' | 'PICKED_UP';
+  pickup_location: GeoPoint;
+  dropoff_location: GeoPoint;
+}
+
+/**
+ * Computes shortest valid multi-stop route distances from `riderLocation` to each
+ * order's dropoff (respecting pickup-before-dropoff for READY orders), returning a
+ * map of orderId -> remaining route distance in km.
+ */
+export function computeBatchRouteDistances(
+  riderLocation: GeoPoint,
+  orders: BatchRouteOrderInput[]
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (orders.length === 0) return result;
+
+  if (orders.length === 1) {
+    const o = orders[0]!;
+    const dist =
+      o.status === 'READY'
+        ? haversineKm(riderLocation, o.pickup_location) +
+          haversineKm(o.pickup_location, o.dropoff_location)
+        : haversineKm(riderLocation, o.dropoff_location);
+    result.set(o.id, round3(dist));
+    return result;
+  }
+
+  // Fallback to independent per-order distances only if unexpectedly large batch size.
+  if (orders.length > 4) {
+    for (const o of orders) {
+      const dist =
+        o.status === 'READY'
+          ? haversineKm(riderLocation, o.pickup_location) +
+            haversineKm(o.pickup_location, o.dropoff_location)
+          : haversineKm(riderLocation, o.dropoff_location);
+      result.set(o.id, round3(dist));
+    }
+    return result;
+  }
+
+  type StopState = {
+    pickedUp: boolean;
+    delivered: boolean;
+  };
+  const states: StopState[] = orders.map((o) => ({
+    pickedUp: o.status === 'PICKED_UP',
+    delivered: false,
+  }));
+
+  let bestTotal = Number.POSITIVE_INFINITY;
+  let bestDistances = new Map<string, number>();
+  const currentDistances = new Map<string, number>();
+  const totalStops = orders.reduce((sum, o) => sum + (o.status === 'READY' ? 2 : 1), 0);
+
+  const search = (pos: GeoPoint, traveledKm: number, visitedCount: number) => {
+    if (traveledKm >= bestTotal) return;
+    if (visitedCount === totalStops) {
+      bestTotal = traveledKm;
+      bestDistances = new Map(currentDistances);
+      return;
+    }
+
+    for (let i = 0; i < orders.length; i++) {
+      const ord = orders[i]!;
+      const st = states[i]!;
+      if (!st.pickedUp) {
+        const leg = haversineKm(pos, ord.pickup_location);
+        st.pickedUp = true;
+        search(ord.pickup_location, traveledKm + leg, visitedCount + 1);
+        st.pickedUp = false;
+      } else if (!st.delivered) {
+        const leg = haversineKm(pos, ord.dropoff_location);
+        const dropKm = traveledKm + leg;
+        st.delivered = true;
+        currentDistances.set(ord.id, round3(dropKm));
+        search(ord.dropoff_location, dropKm, visitedCount + 1);
+        currentDistances.delete(ord.id);
+        st.delivered = false;
+      }
+    }
+  };
+
+  search(riderLocation, 0, 0);
+  return bestDistances;
+}
+
 export function jitterLocationNear(center: GeoPoint, maxRadiusKm: number): GeoPoint {
   const radiusKm = Math.sqrt(Math.random()) * maxRadiusKm;
   const angle = Math.random() * 2 * Math.PI;

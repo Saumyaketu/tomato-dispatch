@@ -2,7 +2,11 @@ import type { AppConfig } from '../../config.js';
 import type { Infrastructure } from '../../infra/interfaces.js';
 import type { Rider, RiderLocationSnapshot } from '../../types/domain.js';
 import { Errors } from '../../utils/errors.js';
-import { calculateEtaSeconds, haversineKm, round3 } from '../../utils/geo.js';
+import {
+  calculateEtaSeconds,
+  computeBatchRouteDistances,
+  type BatchRouteOrderInput,
+} from '../../utils/geo.js';
 import type { DispatchService } from '../dispatch/dispatch.service.js';
 import type { TrackingHub } from '../tracking/tracking.hub.js';
 
@@ -77,17 +81,20 @@ export class RiderService {
       statuses: ['READY', 'PICKED_UP'],
     });
 
+    const routeInputs: BatchRouteOrderInput[] = activeOrders.map((o) => ({
+      id: o.id,
+      status: o.status as 'READY' | 'PICKED_UP',
+      pickup_location: o.pickup_location,
+      dropoff_location: o.dropoff_location,
+    }));
+    const routeDistances = computeBatchRouteDistances(snapshot, routeInputs);
+    const isBatchRoute = activeOrders.length > 1;
+
     for (const order of activeOrders) {
       const phase = order.status === 'READY' ? 'to_pickup' : 'to_dropoff';
-      const target = phase === 'to_pickup' ? order.pickup_location : order.dropoff_location;
-      const distanceToTargetKm = haversineKm(snapshot, target);
+      const totalRemainingKm = routeDistances.get(order.id) ?? 0;
 
-      // Include remaining leg if still heading to pickup.
-      const legAfterPickupKm =
-        phase === 'to_pickup' ? haversineKm(order.pickup_location, order.dropoff_location) : 0;
-      const totalRemainingKm = round3(distanceToTargetKm + legAfterPickupKm);
-
-      const batchBuffer = order.batch_id ? 180 : 0;
+      const batchBuffer = isBatchRoute || order.batch_id ? 180 : 0;
       const etaSeconds = calculateEtaSeconds({
         distanceKm: totalRemainingKm,
         speedKmh: params.speed_kmh,
@@ -95,7 +102,13 @@ export class RiderService {
         bufferSeconds: (phase === 'to_pickup' ? 90 : 45) + batchBuffer,
       });
 
-      await this.infra.store.updateOrderEta(order.id, etaSeconds, totalRemainingKm);
+      const updatedOrder = await this.infra.store.updateOrderEta(
+        order.id,
+        etaSeconds,
+        totalRemainingKm
+      );
+      // Order transitioned to DELIVERED/CANCELLED concurrently; do not emit stale ETA/location.
+      if (!updatedOrder) continue;
 
       await this.tracking.publish(order.id, 'rider.location', {
         rider_id: params.riderId,
@@ -107,7 +120,7 @@ export class RiderService {
         distance_remaining_km: totalRemainingKm,
         eta_seconds: etaSeconds,
         eta_at: new Date(nowMs + etaSeconds * 1000).toISOString(),
-        batch_id: order.batch_id,
+        batch_id: updatedOrder.batch_id,
       });
     }
 

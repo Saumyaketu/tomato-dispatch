@@ -479,7 +479,8 @@ export class PostgresDataStore implements IDataStore {
   ): Promise<Order | null> {
     const res = await this.pool.query(
       `UPDATE orders SET eta_seconds = $2, distance_remaining_km = $3, updated_at = NOW()
-       WHERE id = $1 RETURNING *`,
+       WHERE id = $1 AND status IN ('READY', 'PICKED_UP')
+       RETURNING *`,
       [orderId, etaSeconds, distanceRemainingKm]
     );
     return res.rows[0] ? mapOrder(res.rows[0]) : null;

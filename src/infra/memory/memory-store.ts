@@ -263,7 +263,9 @@ export class MemoryDataStore implements IDataStore {
   ): Promise<Order | null> {
     return this.mutex.withLocks([`order:${orderId}`], () => {
       const order = this.orders.get(orderId);
-      if (!order) return null;
+      if (!order || (order.status !== 'READY' && order.status !== 'PICKED_UP')) {
+        return null;
+      }
       order.eta_seconds = etaSeconds;
       order.distance_remaining_km = distanceRemainingKm;
       order.updated_at = new Date().toISOString();

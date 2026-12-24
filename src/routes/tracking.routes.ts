@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AuthService } from '../modules/auth/auth.service.js';
 import type { OrderService } from '../modules/orders/order.service.js';
 import type { TrackingHub } from '../modules/tracking/tracking.hub.js';
-import { Errors } from '../utils/errors.js';
+import type { TrackingEvent } from '../types/domain.js';
 import { authenticateFromHeaderOrQuery } from '../app.js';
 
 export function registerTrackingRoutes(
@@ -34,10 +34,8 @@ export function registerTrackingRoutes(
     async (req, reply) => {
       const actor = await authenticateFromHeaderOrQuery(req, deps.auth);
       const { id } = req.params as { id: string };
-      const snapshot = await deps.orders.getOrderById(actor, id);
-      if (!snapshot) {
-        throw Errors.notFound('ORDER_NOT_FOUND', `Order ${id} not found`);
-      }
+      // Validate existence and access before hijacking the response.
+      await deps.orders.getOrderById(actor, id);
 
       reply.hijack();
       const raw = reply.raw;
@@ -60,7 +58,50 @@ export function registerTrackingRoutes(
         raw.write(`data: ${payload}\n\n`);
       };
 
-      // Send authoritative snapshot immediately upon connection.
+      let closed = false;
+      let snapshotSent = false;
+      const buffered: TrackingEvent[] = [];
+
+      // Subscribe before reading the snapshot and buffer until snapshot is written
+      // so events emitted around connection setup are never dropped.
+      const unsubscribe = await deps.tracking.subscribe(id, (ev) => {
+        if (closed) return;
+        if (!snapshotSent) {
+          buffered.push(ev);
+          return;
+        }
+        writeEvent(ev.event, ev.data, ev.timestamp);
+      });
+
+      const heartbeat = setInterval(() => {
+        if (raw.writableEnded || raw.destroyed) return;
+        raw.write(': heartbeat\n\n');
+      }, 15_000);
+      heartbeat.unref();
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        void unsubscribe();
+      };
+
+      req.raw.on('close', cleanup);
+      raw.on('close', cleanup);
+      raw.on('error', cleanup);
+
+      if (closed || raw.writableEnded || raw.destroyed) {
+        cleanup();
+        return;
+      }
+
+      const snapshot = await deps.orders.getOrderById(actor, id);
+      if (closed || raw.writableEnded || raw.destroyed) {
+        cleanup();
+        return;
+      }
+
+      // Send authoritative snapshot immediately after subscribing.
       writeEvent('snapshot', {
         id: snapshot.id,
         status: snapshot.status,
@@ -75,23 +116,11 @@ export function registerTrackingRoutes(
         batch_id: snapshot.batch_id,
       });
 
-      const unsubscribe = await deps.tracking.subscribe(id, (ev) => {
+      snapshotSent = true;
+      for (const ev of buffered) {
         writeEvent(ev.event, ev.data, ev.timestamp);
-      });
-
-      const heartbeat = setInterval(() => {
-        if (raw.writableEnded || raw.destroyed) return;
-        raw.write(': heartbeat\n\n');
-      }, 15_000);
-      heartbeat.unref();
-
-      const cleanup = () => {
-        clearInterval(heartbeat);
-        void unsubscribe();
-      };
-
-      req.raw.on('close', cleanup);
-      raw.on('error', cleanup);
+      }
+      buffered.length = 0;
     }
   );
 
@@ -120,7 +149,7 @@ export function registerTrackingRoutes(
     async (req, reply) => {
       const actor = await authenticateFromHeaderOrQuery(req, deps.auth);
       const { id } = req.params as { id: string };
-      const orders = await deps.orders.listRestaurantOrdersForStream(actor, id);
+      await deps.orders.listRestaurantOrdersForStream(actor, id);
 
       reply.hijack();
       const raw = reply.raw;
@@ -148,9 +177,16 @@ export function registerTrackingRoutes(
         raw.write(`data: ${payload}\n\n`);
       };
 
-      writeEvent('snapshot', '', { restaurant_id: id, orders });
+      let closed = false;
+      let snapshotSent = false;
+      const buffered: TrackingEvent[] = [];
 
       const unsubscribe = await deps.tracking.subscribeRestaurant(id, (ev) => {
+        if (closed) return;
+        if (!snapshotSent) {
+          buffered.push(ev);
+          return;
+        }
         writeEvent(ev.event, ev.order_id, ev.data, ev.timestamp);
       });
 
@@ -161,12 +197,34 @@ export function registerTrackingRoutes(
       heartbeat.unref();
 
       const cleanup = () => {
+        if (closed) return;
+        closed = true;
         clearInterval(heartbeat);
         void unsubscribe();
       };
 
       req.raw.on('close', cleanup);
+      raw.on('close', cleanup);
       raw.on('error', cleanup);
+
+      if (closed || raw.writableEnded || raw.destroyed) {
+        cleanup();
+        return;
+      }
+
+      const orders = await deps.orders.listRestaurantOrdersForStream(actor, id);
+      if (closed || raw.writableEnded || raw.destroyed) {
+        cleanup();
+        return;
+      }
+
+      writeEvent('snapshot', '', { restaurant_id: id, orders });
+
+      snapshotSent = true;
+      for (const ev of buffered) {
+        writeEvent(ev.event, ev.order_id, ev.data, ev.timestamp);
+      }
+      buffered.length = 0;
     }
   );
 }

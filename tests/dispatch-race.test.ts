@@ -5,6 +5,7 @@ import { loadConfig } from '../src/config.js';
 import { createInfrastructure } from '../src/infra/factory.js';
 import { MemoryLocationStore } from '../src/infra/memory/memory-location.js';
 import { RedisLocationStore } from '../src/infra/redis/redis-location.js';
+import { RedisPubSub } from '../src/infra/redis/redis-pubsub.js';
 import { RedisRateLimiter } from '../src/infra/redis/redis-ratelimit.js';
 import { generateId, signWebhookPayload } from '../src/utils/crypto.js';
 import { computeBatchDetourKm } from '../src/utils/geo.js';
@@ -807,6 +808,221 @@ describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
       assert.deepEqual(r3, { allowed: false, limit: 2, remaining: 0, resetSeconds: 59 });
     } finally {
       client.disconnect();
+    }
+  });
+
+  it('guards updateOrderEta so DELIVERED orders keep eta_seconds = 0 and never emit stale location events (M5)', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 1,
+      });
+      const riderId = actors.riders[0]!.id;
+      const cust = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.customers[0]!.token));
+      const rest = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.restaurants[0]!.token));
+      const rider = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.riders[0]!.token));
+
+      const { order } = await ctx.orders.createOrder({
+        actor: cust,
+        idempotencyKey: `eta-guard-${generateId()}`,
+        input: { restaurant_id: actors.restaurants[0]!.id, total: 100 },
+      });
+      const payBody = JSON.stringify({
+        id: `evt_eg_${generateId()}`,
+        type: 'payment.succeeded',
+        data: { order_id: order.id, amount: 100 },
+      });
+      await ctx.payments.handleWebhook({
+        rawBody: payBody,
+        signatureHeader: signWebhookPayload(config.paymentWebhookSecret, payBody, Math.floor(Date.now() / 1000)),
+      });
+      await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'ACCEPTED' });
+      await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'READY' });
+
+      const job = await ctx.infra.queue.dequeue(200);
+      assert.ok(job);
+      const offer = await ctx.dispatch.processDispatchJob(job);
+      assert.ok(offer);
+      await ctx.dispatch.acceptOffer(riderId, offer.id);
+      await ctx.orders.transitionStatus({ actor: rider, orderId: order.id, targetStatus: 'PICKED_UP' });
+      await ctx.orders.transitionStatus({ actor: rider, orderId: order.id, targetStatus: 'DELIVERED' });
+
+      const staleUpdate = await ctx.infra.store.updateOrderEta(order.id, 420, 2.5);
+      assert.equal(staleUpdate, null, 'updateOrderEta must reject DELIVERED orders');
+
+      const deliveredOrder = await ctx.infra.store.getOrderById(order.id);
+      assert.equal(deliveredOrder!.eta_seconds, 0);
+      assert.equal(deliveredOrder!.distance_remaining_km, 0);
+    } finally {
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
+
+  it('serializes concurrent RedisPubSub.subscribe calls and registers handlers before SUBSCRIBE resolves (M5)', async () => {
+    const pubsub = new RedisPubSub('redis://127.0.0.1:6399');
+    const internal = pubsub as unknown as {
+      pub: { disconnect: () => void };
+      sub: {
+        subscribe: (ch: string) => Promise<number>;
+        unsubscribe: (ch: string) => Promise<number>;
+        emit: (ev: string, ...args: unknown[]) => boolean;
+        disconnect: () => void;
+      };
+    };
+
+    try {
+      let subscribeCalls = 0;
+      let resolveSub!: () => void;
+      const subGate = new Promise<void>((r) => {
+        resolveSub = r;
+      });
+
+      internal.sub.subscribe = async () => {
+        subscribeCalls++;
+        await subGate;
+        return 1;
+      };
+      internal.sub.unsubscribe = async () => 0;
+
+      const got1: string[] = [];
+      const got2: string[] = [];
+
+      let done1 = false;
+      let done2 = false;
+      const p1 = pubsub.subscribe('order:race-1', (e) => got1.push(e.event)).then((u) => {
+        done1 = true;
+        return u;
+      });
+      const p2 = pubsub.subscribe('order:race-1', (e) => got2.push(e.event)).then((u) => {
+        done2 = true;
+        return u;
+      });
+
+      // Neither caller should resolve before Redis SUBSCRIBE completes
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(done1, false);
+      assert.equal(done2, false);
+      assert.equal(subscribeCalls, 1);
+
+      // Even if a message arrives right as SUBSCRIBE finishes, both handlers receive it
+      internal.sub.emit(
+        'message',
+        'order:race-1',
+        JSON.stringify({ event: 'order.status', order_id: 'race-1', data: {}, timestamp: 't' })
+      );
+      resolveSub();
+
+      const [unsub1, unsub2] = await Promise.all([p1, p2]);
+      assert.equal(done1, true);
+      assert.equal(done2, true);
+      assert.deepEqual(got1, ['order.status']);
+      assert.deepEqual(got2, ['order.status']);
+
+      await unsub1();
+      await unsub2();
+    } finally {
+      internal.pub.disconnect();
+      internal.sub.disconnect();
+    }
+  });
+
+  it('updates Order 1 ETA with 180s batch buffer and includes Order 1 stops in Order 2 ETA (M5)', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+      batchPickupRadiusKm: 1.5,
+      batchMaxDetourKm: 5.0,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const riderId = actors.riders[0]!.id;
+      const restId = actors.restaurants[0]!.id;
+      const restLoc = (await ctx.infra.store.getRestaurantById(restId))!.location;
+      await ctx.riders.ingestLocationPing({
+        riderId,
+        lat: restLoc.lat + 0.0005,
+        lng: restLoc.lng,
+      });
+
+      const cust = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.customers[0]!.token));
+      const rest = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.restaurants[0]!.token));
+
+      const makeOrder = async (idx: number, dropoffLatOffset: number) => {
+        const { order } = await ctx.orders.createOrder({
+          actor: cust,
+          idempotencyKey: `batch-eta-${idx}-${generateId()}`,
+          input: {
+            restaurant_id: restId,
+            total: 150,
+            dropoff: { lat: restLoc.lat + dropoffLatOffset, lng: restLoc.lng },
+          },
+        });
+        const body = JSON.stringify({
+          id: `evt_be_${idx}_${generateId()}`,
+          type: 'payment.succeeded',
+          data: { order_id: order.id, amount: 150 },
+        });
+        await ctx.payments.handleWebhook({
+          rawBody: body,
+          signatureHeader: signWebhookPayload(config.paymentWebhookSecret, body, Math.floor(Date.now() / 1000)),
+        });
+        await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'ACCEPTED' });
+        return ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'READY' });
+      };
+
+      // Order 1 dropoff is ~1.1km north; Order 2 dropoff is ~3.3km north along the same line.
+      const order1 = await makeOrder(1, 0.01);
+      const job1 = await ctx.infra.queue.dequeue(200);
+      assert.ok(job1);
+      const offer1 = await ctx.dispatch.processDispatchJob(job1);
+      assert.ok(offer1);
+      const acc1 = await ctx.dispatch.acceptOffer(riderId, offer1.id);
+      const eta1BeforeBatch = acc1.eta_seconds!;
+
+      const order2 = await makeOrder(2, 0.03);
+      const job2 = await ctx.infra.queue.dequeue(200);
+      assert.ok(job2);
+      const offer2 = await ctx.dispatch.processDispatchJob(job2);
+      assert.ok(offer2);
+      assert.equal(offer2.is_batched, true);
+      const acc2 = await ctx.dispatch.acceptOffer(riderId, offer2.id);
+
+      const refreshed1 = await ctx.infra.store.getOrderById(order1.id);
+      assert.ok(
+        refreshed1!.eta_seconds! >= eta1BeforeBatch + 170,
+        `Order 1 ETA (${refreshed1!.eta_seconds}) should include the +180s batch buffer over initial (${eta1BeforeBatch})`
+      );
+      assert.ok(
+        acc2.eta_seconds! > refreshed1!.eta_seconds!,
+        `Order 2 ETA (${acc2.eta_seconds}) must exceed Order 1 ETA (${refreshed1!.eta_seconds}) when Order 2 is delivered after Order 1`
+      );
+    } finally {
+      await ctx.app.close();
+      await infra.close();
     }
   });
 });
