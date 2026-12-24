@@ -4,7 +4,7 @@ import { buildApp, type AppContext } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { createInfrastructure } from '../src/infra/factory.js';
 import { SupportTools } from '../src/modules/support/support.tools.js';
-import { generateId, signWebhookPayload } from '../src/utils/crypto.js';
+import { generateId, hashPassword, signWebhookPayload, verifyPassword } from '../src/utils/crypto.js';
 
 describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
   let ctx: AppContext;
@@ -833,6 +833,120 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
       assert.equal(trafficRes.classification.is_delayed, true);
     } finally {
       await infra.close();
+    }
+  });
+
+  it('protects /api/eval/admin-token and /api/eval/sign-webhook even when ENABLE_EVAL_HOOKS=true (M1)', async () => {
+    const secConfig = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      enableEvalHooks: true,
+      evalHooksSecret: 'eval-secret-123',
+      rateLimitEnabled: false,
+    });
+    const secInfra = await createInfrastructure(secConfig);
+    const secCtx = await buildApp(secConfig, secInfra);
+
+    try {
+      const actors = await secCtx.auth.createEvalActors({
+        riders: 0,
+        restaurants: 0,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const custToken = actors.customers[0]!.token;
+
+      // Unauthenticated -> 401
+      const unauthAdmin = await secCtx.app.inject({ method: 'POST', url: '/api/eval/admin-token' });
+      assert.equal(unauthAdmin.statusCode, 401);
+      const unauthSign = await secCtx.app.inject({
+        method: 'POST',
+        url: '/api/eval/sign-webhook',
+        payload: { raw_body: '{}' },
+      });
+      assert.equal(unauthSign.statusCode, 401);
+
+      // Non-admin -> 403
+      const custAdmin = await secCtx.app.inject({
+        method: 'POST',
+        url: '/api/eval/admin-token',
+        headers: { authorization: `Bearer ${custToken}` },
+      });
+      assert.equal(custAdmin.statusCode, 403);
+      const custSign = await secCtx.app.inject({
+        method: 'POST',
+        url: '/api/eval/sign-webhook',
+        headers: { authorization: `Bearer ${custToken}` },
+        payload: { raw_body: '{}' },
+      });
+      assert.equal(custSign.statusCode, 403);
+
+      // Admin JWT -> 200
+      const adminOk = await secCtx.app.inject({
+        method: 'POST',
+        url: '/api/eval/admin-token',
+        headers: { authorization: `Bearer ${secCtx.adminToken}` },
+      });
+      assert.equal(adminOk.statusCode, 200);
+
+      // Valid X-Eval-Secret -> 200
+      const secretSignOk = await secCtx.app.inject({
+        method: 'POST',
+        url: '/api/eval/sign-webhook',
+        headers: { 'x-eval-secret': 'eval-secret-123' },
+        payload: { raw_body: '{}' },
+      });
+      assert.equal(secretSignOk.statusCode, 200);
+    } finally {
+      await secCtx.app.close();
+      await secInfra.close();
+    }
+  });
+
+  it('ignores spoofed X-Forwarded-For headers by default and hashes passwords asynchronously (M1)', async () => {
+    const hash = await hashPassword('s3cret-pass');
+    assert.equal(await verifyPassword('s3cret-pass', hash), true);
+    assert.equal(await verifyPassword('wrong-pass', hash), false);
+
+    const tightConfig = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: true,
+      rateLimitAuthMax: 2,
+      rateLimitWindowSeconds: 60,
+    });
+    assert.equal(tightConfig.trustProxy, false);
+    const tightInfra = await createInfrastructure(tightConfig);
+    const tightCtx = await buildApp(tightConfig, tightInfra);
+
+    try {
+      const r1 = await tightCtx.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: { 'x-forwarded-for': '1.1.1.1' },
+        payload: { email: 'x@y.com', password: 'pw' },
+      });
+      const r2 = await tightCtx.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: { 'x-forwarded-for': '2.2.2.2' },
+        payload: { email: 'x@y.com', password: 'pw' },
+      });
+      const r3 = await tightCtx.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: { 'x-forwarded-for': '3.3.3.3' },
+        payload: { email: 'x@y.com', password: 'pw' },
+      });
+      assert.equal(r1.statusCode, 401);
+      assert.equal(r2.statusCode, 401);
+      assert.equal(r3.statusCode, 429, 'Spoofed X-Forwarded-For must not bypass auth rate limit');
+    } finally {
+      await tightCtx.app.close();
+      await tightInfra.close();
     }
   });
 });

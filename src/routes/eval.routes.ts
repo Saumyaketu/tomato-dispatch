@@ -1,6 +1,8 @@
-import type { FastifyInstance } from 'fastify';
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppConfig } from '../config.js';
 import type { AuthService } from '../modules/auth/auth.service.js';
+import { authenticate } from '../app.js';
 import { Errors } from '../utils/errors.js';
 import { signWebhookPayload } from '../utils/crypto.js';
 import { evalActorsSchema } from '../utils/validation.js';
@@ -21,6 +23,25 @@ export function registerEvalRoutes(
         'EVAL_HOOKS_DISABLED',
         'Eval hooks are disabled. Set ENABLE_EVAL_HOOKS=true to enable.'
       );
+    }
+  }
+
+  async function assertPrivilegedEvalAccess(req: FastifyRequest): Promise<void> {
+    assertEvalEnabled();
+    const secret = deps.config.evalHooksSecret;
+    const rawHeader = req.headers['x-eval-secret'];
+    const provided = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    if (secret && provided) {
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(secret, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        return;
+      }
+      throw Errors.unauthorized('INVALID_EVAL_SECRET', 'Invalid X-Eval-Secret header');
+    }
+    const actor = await authenticate(req, deps.auth);
+    if (actor.role !== 'admin') {
+      throw Errors.forbidden('FORBIDDEN', 'Admin role or valid X-Eval-Secret is required');
     }
   }
   app.post(
@@ -96,7 +117,8 @@ export function registerEvalRoutes(
     {
       schema: {
         tags: ['Eval Hooks'],
-        summary: 'Compute HMAC-SHA256 X-Signature header for testing webhooks (gated by ENABLE_EVAL_HOOKS)',
+        summary: 'Compute HMAC-SHA256 X-Signature header for testing webhooks (admin or X-Eval-Secret required)',
+        security: [{ bearerAuth: [] }],
         body: {
           type: 'object',
           required: ['raw_body'],
@@ -108,7 +130,7 @@ export function registerEvalRoutes(
       },
     },
     async (req, reply) => {
-      assertEvalEnabled();
+      await assertPrivilegedEvalAccess(req);
       const parsed = signWebhookSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         throw Errors.badRequest('VALIDATION_ERROR', 'Invalid sign-webhook payload', {
@@ -130,11 +152,12 @@ export function registerEvalRoutes(
     {
       schema: {
         tags: ['Eval Hooks'],
-        summary: 'Issue admin JWT for ops panels in /demo (gated by ENABLE_EVAL_HOOKS)',
+        summary: 'Issue admin JWT for ops panels (admin or X-Eval-Secret required)',
+        security: [{ bearerAuth: [] }],
       },
     },
-    async (_req, reply) => {
-      assertEvalEnabled();
+    async (req, reply) => {
+      await assertPrivilegedEvalAccess(req);
       if (!deps.adminToken) {
         throw Errors.notFound('ADMIN_TOKEN_UNAVAILABLE', 'Admin token is not available');
       }

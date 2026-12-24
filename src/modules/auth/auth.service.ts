@@ -80,7 +80,7 @@ export class AuthService {
       email: input.email.toLowerCase(),
       name: input.name,
       role: input.role,
-      password_hash: hashPassword(input.password),
+      password_hash: await hashPassword(input.password),
       created_at: nowIso,
     };
 
@@ -143,7 +143,7 @@ export class AuthService {
     rider?: Rider | null;
   }> {
     const user = await this.infra.store.getUserByEmail(email.toLowerCase());
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
       throw Errors.unauthorized('INVALID_CREDENTIALS', 'Invalid email or password');
     }
     const token = this.issueToken(user);
@@ -164,7 +164,7 @@ export class AuthService {
         email,
         name: 'Tomato Ops Admin',
         role: 'admin',
-        password_hash: hashPassword(password),
+        password_hash: await hashPassword(password),
         created_at: new Date().toISOString(),
       });
     }
@@ -184,7 +184,7 @@ export class AuthService {
   }): Promise<EvalActorsResult> {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const evalPassHash = hashPassword('eval-actor-password');
+    const evalPassHash = await hashPassword('eval-actor-password');
 
     const riders: EvalActorsResult['riders'] = [];
     const restaurants: EvalActorsResult['restaurants'] = [];

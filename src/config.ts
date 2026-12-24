@@ -13,6 +13,27 @@ function parseNum(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function parseTrustProxy(
+  value: string | undefined
+): boolean | string | string[] | ((address: string, hop: number) => boolean) {
+  if (!value || value.trim() === '') return false;
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  if (lower === 'true' || lower === 'yes') return true;
+  if (/^\d+$/.test(trimmed)) {
+    const maxHops = Number(trimmed);
+    return (_address: string, hop: number) => hop < maxHops;
+  }
+  if (trimmed.includes(',')) {
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return trimmed;
+}
+
 export type StorageMode = 'memory' | 'postgres-redis';
 
 export interface AppConfig {
@@ -28,6 +49,8 @@ export interface AppConfig {
   paymentWebhookSecret: string;
   paymentWebhookToleranceSeconds: number;
   enableEvalHooks: boolean;
+  evalHooksSecret: string | undefined;
+  trustProxy: boolean | string | string[] | ((address: string, hop: number) => boolean);
   offerTimeoutSeconds: number;
   riderOfflineSeconds: number;
   dispatchSearchRadiusKm: number;
@@ -84,6 +107,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     paymentWebhookSecret: process.env.PAYMENT_WEBHOOK_SECRET || 'whsec_aiopen_r2_test',
     paymentWebhookToleranceSeconds: parseNum(process.env.PAYMENT_WEBHOOK_TOLERANCE_SECONDS, 300),
     enableEvalHooks: parseBool(process.env.ENABLE_EVAL_HOOKS, true),
+    evalHooksSecret: process.env.EVAL_HOOKS_SECRET?.trim() || undefined,
+    trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     offerTimeoutSeconds: parseNum(process.env.OFFER_TIMEOUT_SECONDS, 30),
     riderOfflineSeconds: parseNum(process.env.RIDER_OFFLINE_SECONDS, 60),
     dispatchSearchRadiusKm: parseNum(process.env.DISPATCH_SEARCH_RADIUS_KM, 5),

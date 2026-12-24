@@ -282,106 +282,139 @@ export class MemoryDataStore implements IDataStore {
     nowIso: string;
     requirePaidForAccept?: boolean;
   }): Promise<TransitionOrderResult | TransitionOrderFailure> {
-    const currentOrder = this.orders.get(params.orderId);
-    if (!currentOrder) {
-      return { ok: false, code: 'ORDER_NOT_FOUND', message: `Order ${params.orderId} not found` };
-    }
-
-    const locks = [`order:${params.orderId}`];
-    if (currentOrder.rider_id) locks.push(`rider:${currentOrder.rider_id}`);
-
-    return this.mutex.withLocks(locks, () => {
-      const order = this.orders.get(params.orderId);
-      if (!order) {
+    for (;;) {
+      const currentOrder = this.orders.get(params.orderId);
+      if (!currentOrder) {
         return { ok: false, code: 'ORDER_NOT_FOUND', message: `Order ${params.orderId} not found` };
       }
 
-      const allowed = LEGAL_TRANSITIONS[order.status];
-      if (!allowed.includes(params.targetStatus)) {
-        return {
-          ok: false,
-          code: 'INVALID_STATE_TRANSITION',
-          message: `Cannot transition order from ${order.status} to ${params.targetStatus}`,
-          details: { from: order.status, to: params.targetStatus, allowed },
-        };
-      }
+      const expectedRiderId = currentOrder.rider_id;
+      const locks = [`order:${params.orderId}`];
+      if (expectedRiderId) locks.push(`rider:${expectedRiderId}`);
 
-      if (
-        params.targetStatus === 'ACCEPTED' &&
-        (params.requirePaidForAccept ?? true) &&
-        order.payment_status !== 'PAID'
-      ) {
-        return {
-          ok: false,
-          code: 'PAYMENT_REQUIRED',
-          message: 'Order cannot be accepted before payment succeeds',
-          details: { payment_status: order.payment_status },
-        };
-      }
+      const outcome = await this.mutex.withLocks(locks, (): {
+        retry: boolean;
+        result?: TransitionOrderResult | TransitionOrderFailure;
+      } => {
+        const order = this.orders.get(params.orderId);
+        if (!order) {
+          return {
+            retry: false,
+            result: {
+              ok: false,
+              code: 'ORDER_NOT_FOUND',
+              message: `Order ${params.orderId} not found`,
+            },
+          };
+        }
+        // Re-acquire with the updated rider lock if rider_id changed while waiting.
+        if (order.rider_id !== expectedRiderId) {
+          return { retry: true };
+        }
 
-      if (
-        (params.targetStatus === 'PICKED_UP' || params.targetStatus === 'DELIVERED') &&
-        !order.rider_id
-      ) {
-        return {
-          ok: false,
-          code: 'RIDER_NOT_ASSIGNED',
-          message: `Cannot mark order ${params.targetStatus} without an assigned rider`,
-        };
-      }
+        const allowed = LEGAL_TRANSITIONS[order.status];
+        if (!allowed.includes(params.targetStatus)) {
+          return {
+            retry: false,
+            result: {
+              ok: false,
+              code: 'INVALID_STATE_TRANSITION',
+              message: `Cannot transition order from ${order.status} to ${params.targetStatus}`,
+              details: { from: order.status, to: params.targetStatus, allowed },
+            },
+          };
+        }
 
-      const prevStatus = order.status;
-      order.status = params.targetStatus;
-      order.updated_at = params.nowIso;
-      order.status_history.push({
-        from: prevStatus,
-        to: params.targetStatus,
-        actor_id: params.actorId,
-        actor_role: params.actorRole,
-        ...(params.reason ? { reason: params.reason } : {}),
-        at: params.nowIso,
-      });
+        if (
+          params.targetStatus === 'ACCEPTED' &&
+          (params.requirePaidForAccept ?? true) &&
+          order.payment_status !== 'PAID'
+        ) {
+          return {
+            retry: false,
+            result: {
+              ok: false,
+              code: 'PAYMENT_REQUIRED',
+              message: 'Order cannot be accepted before payment succeeds',
+              details: { payment_status: order.payment_status },
+            },
+          };
+        }
 
-      let releasedRiderId: string | null = null;
-      const cancelledOfferIds: string[] = [];
+        if (
+          (params.targetStatus === 'PICKED_UP' || params.targetStatus === 'DELIVERED') &&
+          !order.rider_id
+        ) {
+          return {
+            retry: false,
+            result: {
+              ok: false,
+              code: 'RIDER_NOT_ASSIGNED',
+              message: `Cannot mark order ${params.targetStatus} without an assigned rider`,
+            },
+          };
+        }
 
-      if (params.targetStatus === 'ACCEPTED') order.accepted_at = params.nowIso;
-      if (params.targetStatus === 'READY') order.ready_at = params.nowIso;
-      if (params.targetStatus === 'PICKED_UP') order.picked_up_at = params.nowIso;
+        const prevStatus = order.status;
+        order.status = params.targetStatus;
+        order.updated_at = params.nowIso;
+        order.status_history.push({
+          from: prevStatus,
+          to: params.targetStatus,
+          actor_id: params.actorId,
+          actor_role: params.actorRole,
+          ...(params.reason ? { reason: params.reason } : {}),
+          at: params.nowIso,
+        });
 
-      if (params.targetStatus === 'DELIVERED') {
-        order.delivered_at = params.nowIso;
-        order.eta_seconds = 0;
-        order.distance_remaining_km = 0;
-        releasedRiderId = this.releaseActiveAssignment(order, 'COMPLETED', params.nowIso);
-      }
+        let releasedRiderId: string | null = null;
+        const cancelledOfferIds: string[] = [];
 
-      if (params.targetStatus === 'CANCELLED') {
-        order.cancelled_at = params.nowIso;
-        order.cancellation_reason = params.reason ?? null;
-        order.eta_seconds = null;
-        releasedRiderId = this.releaseActiveAssignment(order, 'CANCELLED', params.nowIso);
+        if (params.targetStatus === 'ACCEPTED') order.accepted_at = params.nowIso;
+        if (params.targetStatus === 'READY') order.ready_at = params.nowIso;
+        if (params.targetStatus === 'PICKED_UP') order.picked_up_at = params.nowIso;
 
-        const orderOfferIds = this.offersByOrder.get(order.id);
-        if (orderOfferIds) {
-          for (const oid of orderOfferIds) {
-            const off = this.offers.get(oid);
-            if (off && off.status === 'PENDING') {
-              off.status = 'CANCELLED';
-              off.responded_at = params.nowIso;
-              cancelledOfferIds.push(oid);
+        if (params.targetStatus === 'DELIVERED') {
+          order.delivered_at = params.nowIso;
+          order.eta_seconds = 0;
+          order.distance_remaining_km = 0;
+          releasedRiderId = this.releaseActiveAssignment(order, 'COMPLETED', params.nowIso);
+        }
+
+        if (params.targetStatus === 'CANCELLED') {
+          order.cancelled_at = params.nowIso;
+          order.cancellation_reason = params.reason ?? null;
+          order.eta_seconds = null;
+          releasedRiderId = this.releaseActiveAssignment(order, 'CANCELLED', params.nowIso);
+
+          const orderOfferIds = this.offersByOrder.get(order.id);
+          if (orderOfferIds) {
+            for (const oid of orderOfferIds) {
+              const off = this.offers.get(oid);
+              if (off && off.status === 'PENDING') {
+                off.status = 'CANCELLED';
+                off.responded_at = params.nowIso;
+                cancelledOfferIds.push(oid);
+              }
             }
           }
         }
-      }
 
-      return {
-        ok: true,
-        order: clone(order),
-        releasedRiderId,
-        cancelledOfferIds,
-      };
-    });
+        return {
+          retry: false,
+          result: {
+            ok: true,
+            order: clone(order),
+            releasedRiderId,
+            cancelledOfferIds,
+          },
+        };
+      });
+
+      if (!outcome.retry && outcome.result) {
+        return outcome.result;
+      }
+    }
   }
 
   private releaseActiveAssignment(

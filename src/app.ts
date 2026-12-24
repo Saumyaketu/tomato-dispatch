@@ -96,7 +96,7 @@ export async function enforceRateLimit(
 
 export async function buildApp(config: AppConfig, infra: Infrastructure): Promise<AppContext> {
   const app = Fastify({
-    trustProxy: true,
+    trustProxy: config.trustProxy,
     logger:
       config.nodeEnv === 'test'
         ? false
