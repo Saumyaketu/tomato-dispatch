@@ -206,6 +206,21 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
     assert.equal(unpaidAccept.status, 409);
     assert.equal(unpaidAccept.data.error.code, 'PAYMENT_REQUIRED');
 
+    // Unsigned malformed payloads must fail HMAC auth (401) before body validation (400)
+    const unsignedMalformedRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unexpected: 'field' }),
+    });
+    assert.equal(unsignedMalformedRes.status, 401);
+
+    const unsignedInvalidJsonRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    assert.equal(unsignedInvalidJsonRes.status, 401);
+
     // Forged webhook rejected
     const rawWebhook = JSON.stringify({
       id: `evt_${generateId()}`,
@@ -213,6 +228,18 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
       data: { order_id: orderId, amount: 300 },
     });
     const nowSec = Math.floor(Date.now() / 1000);
+
+    // Signed malformed payload fails schema validation (400) after HMAC passes
+    const signedMalformedBody = JSON.stringify({ unexpected: 'field' });
+    const signedMalformedRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature': signWebhookPayload(webhookSecret, signedMalformedBody, nowSec),
+      },
+      body: signedMalformedBody,
+    });
+    assert.equal(signedMalformedRes.status, 400);
     const forgedRes = await fetch(`${baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: {

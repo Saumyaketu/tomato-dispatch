@@ -19,7 +19,7 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: PAYMENT_WEBHOOK_SECRET
-        generateValue: true
+        value: whsec_aiopen_r2_test
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY
