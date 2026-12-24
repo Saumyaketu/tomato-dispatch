@@ -6,6 +6,11 @@ export class RedisRateLimiter implements IRateLimiter {
 
   constructor(redisUrl: string) {
     this.redis = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
+    this.redis.on('error', (err) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error('[RedisRateLimiter] Redis error:', err.message);
+      }
+    });
   }
 
   async check(key: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {

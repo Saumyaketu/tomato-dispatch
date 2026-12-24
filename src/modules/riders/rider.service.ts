@@ -124,15 +124,13 @@ export class RiderService {
   /**
    * Marks riders silent for >= RIDER_OFFLINE_SECONDS (default 60s) offline and removes
    * them from the dispatchable spatial index until their next ping arrives.
+   * Both Redis eviction and store update are guarded by cutoffMs so a fresh ping
+   * arriving concurrently can never be overwritten as offline.
    */
   async sweepOfflineRiders(nowMs = Date.now()): Promise<string[]> {
     const cutoffMs = nowMs - this.config.riderOfflineSeconds * 1000;
-    const expiredIds = await this.infra.locations.findExpiredHeartbeatRiderIds(cutoffMs);
+    const expiredIds = await this.infra.locations.evictExpiredRiders(cutoffMs);
     if (expiredIds.length === 0) return [];
-
-    for (const riderId of expiredIds) {
-      await this.infra.locations.removeRiderFromDispatch(riderId);
-    }
-    return this.infra.store.markRidersOffline(expiredIds);
+    return this.infra.store.markRidersOffline(expiredIds, cutoffMs);
   }
 }

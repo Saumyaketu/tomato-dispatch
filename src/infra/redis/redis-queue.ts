@@ -30,6 +30,13 @@ export class RedisDispatchQueue implements IDispatchQueue {
   constructor(redisUrl: string) {
     this.producer = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
     this.consumer = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
+    const onError = (role: string) => (err: Error) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error(`[RedisDispatchQueue:${role}] Redis error:`, err.message);
+      }
+    };
+    this.producer.on('error', onError('producer'));
+    this.consumer.on('error', onError('consumer'));
   }
 
   async init(): Promise<void> {
@@ -75,11 +82,20 @@ export class RedisDispatchQueue implements IDispatchQueue {
   }
 
   async dequeue(timeoutMs: number): Promise<DispatchJob | null> {
-    await this.promoteDelayed(Date.now());
     const immediate = await this.consumer.rpop(READY_KEY);
     if (immediate) {
       try {
         return JSON.parse(immediate) as DispatchJob;
+      } catch {
+        return null;
+      }
+    }
+
+    await this.promoteDelayed(Date.now());
+    const afterPromote = await this.consumer.rpop(READY_KEY);
+    if (afterPromote) {
+      try {
+        return JSON.parse(afterPromote) as DispatchJob;
       } catch {
         return null;
       }

@@ -6,6 +6,7 @@ import type { DispatchService } from './dispatch.service.js';
 export class DispatchWorker {
   private running = false;
   private loopPromise: Promise<void> | null = null;
+  private readonly inFlightJobs = new Set<Promise<void>>();
   private offerSweeper: NodeJS.Timeout | null = null;
   private offlineSweeper: NodeJS.Timeout | null = null;
   private readyOrderSweeper: NodeJS.Timeout | null = null;
@@ -50,11 +51,28 @@ export class DispatchWorker {
   }
 
   private async consumeLoop(): Promise<void> {
+    const concurrency = Math.max(1, this.config.dispatchWorkerConcurrency);
     while (this.running) {
       try {
+        if (this.inFlightJobs.size >= concurrency) {
+          await Promise.race(this.inFlightJobs);
+          continue;
+        }
         const job = await this.infra.queue.dequeue(this.config.dispatchWorkerPollMs);
         if (!job) continue;
-        await this.dispatch.processDispatchJob(job);
+
+        const p = this.dispatch
+          .processDispatchJob(job)
+          .then(() => undefined)
+          .catch((err) => {
+            if (this.running) {
+              this.logger.error('dispatch worker job error', err);
+            }
+          })
+          .finally(() => {
+            this.inFlightJobs.delete(p);
+          });
+        this.inFlightJobs.add(p);
       } catch (err) {
         if (!this.running) break;
         this.logger.error('dispatch worker job error', err);
@@ -82,6 +100,12 @@ export class DispatchWorker {
         new Promise<void>((resolve) => setTimeout(resolve, 1000)),
       ]);
       this.loopPromise = null;
+    }
+    if (this.inFlightJobs.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.inFlightJobs]),
+        new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+      ]);
     }
   }
 }

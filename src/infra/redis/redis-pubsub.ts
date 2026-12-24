@@ -10,6 +10,13 @@ export class RedisPubSub implements IPubSub {
   constructor(redisUrl: string) {
     this.pub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
     this.sub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
+    const onError = (role: string) => (err: Error) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error(`[RedisPubSub:${role}] Redis error:`, err.message);
+      }
+    };
+    this.pub.on('error', onError('pub'));
+    this.sub.on('error', onError('sub'));
     this.sub.on('message', (channel, message) => {
       const set = this.handlers.get(channel);
       if (!set || set.size === 0) return;

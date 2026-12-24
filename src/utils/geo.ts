@@ -140,15 +140,27 @@ export function encodeGeohash(lat: number, lng: number, precision = 5): string {
  */
 export function coveringGeohashes(center: GeoPoint, radiusKm: number, precision = 5): string[] {
   const latDelta = radiusKm / 111.32;
-  const lngDelta = radiusKm / (111.32 * Math.max(0.1, Math.cos(toRadians(center.lat))));
-  // Step roughly half a precision-5 cell (~2.4km) so every overlapping cell is visited.
-  const stepLat = 0.022;
-  const stepLng = 0.022 / Math.max(0.1, Math.cos(toRadians(center.lat)));
-  const cells = new Set<string>();
+  const maxAbsLat = Math.min(89.9, Math.max(Math.abs(center.lat - latDelta), Math.abs(center.lat + latDelta)));
+  const cosLat = Math.max(0.01, Math.cos(toRadians(maxAbsLat)));
+  const lngDelta = Math.min(180, radiusKm / (111.32 * cosLat));
 
-  for (let lat = center.lat - latDelta - stepLat; lat <= center.lat + latDelta + stepLat; lat += stepLat) {
+  // Geohash cell dimensions are fixed in degrees regardless of latitude; step half a cell
+  // in both lat and lng so high-latitude queries (>= 60°) never skip longitude columns.
+  const totalBits = precision * 5;
+  const lngBits = Math.ceil(totalBits / 2);
+  const latBits = Math.floor(totalBits / 2);
+  const stepLat = (180 / Math.pow(2, latBits)) * 0.5;
+  const stepLng = (360 / Math.pow(2, lngBits)) * 0.5;
+
+  const cells = new Set<string>();
+  const minLat = center.lat - latDelta - stepLat;
+  const maxLat = center.lat + latDelta + stepLat;
+  const minLng = lngDelta >= 180 ? -180 : center.lng - lngDelta - stepLng;
+  const maxLng = lngDelta >= 180 ? 180 : center.lng + lngDelta + stepLng;
+
+  for (let lat = minLat; lat <= maxLat; lat += stepLat) {
     const clampedLat = Math.max(-89.999, Math.min(89.999, lat));
-    for (let lng = center.lng - lngDelta - stepLng; lng <= center.lng + lngDelta + stepLng; lng += stepLng) {
+    for (let lng = minLng; lng <= maxLng; lng += stepLng) {
       const wrappedLng = ((((lng + 180) % 360) + 360) % 360) - 180;
       cells.add(encodeGeohash(clampedLat, wrappedLng, precision));
     }

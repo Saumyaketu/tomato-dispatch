@@ -554,4 +554,72 @@ describe('Tomato Live API Integration Tests (M1–M7 + Bonus)', () => {
     assert.ok(buffer.includes(o1.data.id));
     assert.ok(buffer.includes(o2.data.id));
   });
+
+  it('scopes order status rate limiting per order so a single restaurant is not 429-blocked across orders', async () => {
+    const tightStatusConfig = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: true,
+      rateLimitDefaultMax: 3,
+      rateLimitWindowSeconds: 60,
+    });
+    const tightInfra = await createInfrastructure(tightStatusConfig);
+    const tightCtx = await buildApp(tightStatusConfig, tightInfra);
+
+    try {
+      const actors = await tightCtx.auth.createEvalActors({
+        riders: 0,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const rest = actors.restaurants[0]!;
+      const cust = actors.customers[0]!;
+      const custAuth = await tightCtx.auth.resolveContext(tightCtx.auth.verifyToken(cust.token));
+
+      // Create & pay 3 distinct orders -> 6 status transitions (ACCEPTED + READY) from 1 restaurant.
+      // With per-user bucketing and limit=3, calls 4-6 would have returned 429; per-order bucketing allows all 6.
+      for (let i = 0; i < 3; i++) {
+        const { order } = await tightCtx.orders.createOrder({
+          actor: custAuth,
+          idempotencyKey: `rl-ord-${i}-${generateId()}`,
+          input: { restaurant_id: rest.id, total: 100 },
+        });
+        const payBody = JSON.stringify({
+          id: `evt_rl_${i}_${generateId()}`,
+          type: 'payment.succeeded',
+          data: { order_id: order.id, amount: 100 },
+        });
+        await tightCtx.payments.handleWebhook({
+          rawBody: payBody,
+          signatureHeader: signWebhookPayload(
+            tightStatusConfig.paymentWebhookSecret,
+            payBody,
+            Math.floor(Date.now() / 1000)
+          ),
+        });
+
+        const acc = await tightCtx.app.inject({
+          method: 'POST',
+          url: `/api/orders/${order.id}/status`,
+          headers: { authorization: `Bearer ${rest.token}` },
+          payload: { status: 'ACCEPTED' },
+        });
+        assert.equal(acc.statusCode, 200);
+
+        const rdy = await tightCtx.app.inject({
+          method: 'POST',
+          url: `/api/orders/${order.id}/status`,
+          headers: { authorization: `Bearer ${rest.token}` },
+          payload: { status: 'READY' },
+        });
+        assert.equal(rdy.statusCode, 200);
+      }
+    } finally {
+      await tightCtx.app.close();
+      await tightInfra.close();
+    }
+  });
 });

@@ -26,6 +26,7 @@ import type {
   IDataStore,
   RecordPaymentResult,
   RejectOfferResult,
+  RiderDispatchCandidate,
   TransitionOrderFailure,
   TransitionOrderResult,
 } from '../interfaces.js';
@@ -316,12 +317,24 @@ export class PostgresDataStore implements IDataStore {
     return res.rows[0] ? mapRider(res.rows[0]) : null;
   }
 
-  async markRidersOffline(riderIds: string[]): Promise<string[]> {
+  async markRidersOffline(riderIds: string[], cutoffMs?: number): Promise<string[]> {
     if (riderIds.length === 0) return [];
-    const res = await this.pool.query(
-      `UPDATE riders SET online = FALSE WHERE id = ANY($1::text[]) AND online = TRUE RETURNING id`,
-      [riderIds]
-    );
+    const res =
+      cutoffMs !== undefined
+        ? await this.pool.query(
+            `UPDATE riders SET online = FALSE
+             WHERE id = ANY($1::text[])
+               AND online = TRUE
+               AND (last_ping_ms IS NULL OR last_ping_ms <= $2)
+             RETURNING id`,
+            [riderIds, cutoffMs]
+          )
+        : await this.pool.query(
+            `UPDATE riders SET online = FALSE
+             WHERE id = ANY($1::text[]) AND online = TRUE
+             RETURNING id`,
+            [riderIds]
+          );
     return res.rows.map((r) => String(r.id));
   }
 
@@ -672,6 +685,76 @@ export class PostgresDataStore implements IDataStore {
       [orderId, nowMs]
     );
     return res.rowCount !== null && res.rowCount > 0;
+  }
+
+  async listPendingOfferOrderIds(orderIds: string[], nowMs: number): Promise<Set<string>> {
+    if (orderIds.length === 0) return new Set();
+    const res = await this.pool.query(
+      `SELECT DISTINCT order_id FROM dispatch_offers
+       WHERE order_id = ANY($1::text[]) AND status = 'PENDING' AND expires_at_ms > $2`,
+      [orderIds, nowMs]
+    );
+    return new Set(res.rows.map((r) => String(r.order_id)));
+  }
+
+  async getRiderDispatchCandidates(
+    riderIds: string[],
+    nowMs: number
+  ): Promise<Map<string, RiderDispatchCandidate>> {
+    const out = new Map<string, RiderDispatchCandidate>();
+    if (riderIds.length === 0) return out;
+
+    const [ridersRes, offersRes, ordersRes] = await Promise.all([
+      this.pool.query(
+        `SELECT * FROM riders
+         WHERE id = ANY($1::text[]) AND online = TRUE AND active_load < capacity`,
+        [riderIds]
+      ),
+      this.pool.query(
+        `SELECT id, rider_id FROM dispatch_offers
+         WHERE rider_id = ANY($1::text[]) AND status = 'PENDING' AND expires_at_ms > $2`,
+        [riderIds, nowMs]
+      ),
+      this.pool.query(
+        `SELECT * FROM orders
+         WHERE rider_id = ANY($1::text[]) AND status IN ('READY', 'PICKED_UP')`,
+        [riderIds]
+      ),
+    ]);
+
+    const pendingByRider = new Map<string, string[]>();
+    for (const row of offersRes.rows) {
+      const rid = String(row.rider_id);
+      let list = pendingByRider.get(rid);
+      if (!list) {
+        list = [];
+        pendingByRider.set(rid, list);
+      }
+      list.push(String(row.id));
+    }
+
+    const activeOrdersByRider = new Map<string, Order[]>();
+    for (const row of ordersRes.rows) {
+      const ord = mapOrder(row);
+      if (!ord.rider_id) continue;
+      let list = activeOrdersByRider.get(ord.rider_id);
+      if (!list) {
+        list = [];
+        activeOrdersByRider.set(ord.rider_id, list);
+      }
+      list.push(ord);
+    }
+
+    for (const row of ridersRes.rows) {
+      const rider = mapRider(row);
+      out.set(rider.id, {
+        rider,
+        pendingOfferIds: pendingByRider.get(rider.id) ?? [],
+        activeOrders: activeOrdersByRider.get(rider.id) ?? [],
+      });
+    }
+
+    return out;
   }
 
   async acceptOfferAtomic(params: {

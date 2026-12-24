@@ -33,6 +33,7 @@ export interface AppConfig {
   dispatchSearchRadiusKm: number;
   dispatchSurgeRadiusKm: number;
   dispatchWorkerPollMs: number;
+  dispatchWorkerConcurrency: number;
   offerSweeperIntervalMs: number;
   offlineSweeperIntervalMs: number;
   readyOrderSweeperIntervalMs: number;
@@ -88,6 +89,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dispatchSearchRadiusKm: parseNum(process.env.DISPATCH_SEARCH_RADIUS_KM, 5),
     dispatchSurgeRadiusKm: parseNum(process.env.DISPATCH_SURGE_RADIUS_KM, 8),
     dispatchWorkerPollMs: parseNum(process.env.DISPATCH_WORKER_POLL_MS, 50),
+    dispatchWorkerConcurrency: Math.max(1, parseNum(process.env.DISPATCH_WORKER_CONCURRENCY, 12)),
     offerSweeperIntervalMs: parseNum(process.env.OFFER_SWEEPER_INTERVAL_MS, 1000),
     offlineSweeperIntervalMs: parseNum(process.env.OFFLINE_SWEEPER_INTERVAL_MS, 5000),
     readyOrderSweeperIntervalMs: parseNum(process.env.READY_ORDER_SWEEPER_INTERVAL_MS, 2000),
@@ -100,9 +102,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dispatchDelayThresholdSeconds: parseNum(process.env.DISPATCH_DELAY_THRESHOLD_SECONDS, 120),
     deliveryDelayThresholdSeconds: parseNum(process.env.DELIVERY_DELAY_THRESHOLD_SECONDS, 1200),
     rateLimitEnabled: parseBool(process.env.RATE_LIMIT_ENABLED, true),
-    rateLimitDefaultMax: parseNum(process.env.RATE_LIMIT_DEFAULT_MAX, 600),
+    rateLimitDefaultMax: parseNum(process.env.RATE_LIMIT_DEFAULT_MAX, 5000),
     rateLimitLocationMax: parseNum(process.env.RATE_LIMIT_LOCATION_MAX, 120),
-    rateLimitAuthMax: parseNum(process.env.RATE_LIMIT_AUTH_MAX, 30),
+    rateLimitAuthMax: parseNum(process.env.RATE_LIMIT_AUTH_MAX, 500),
     rateLimitSupportMax: parseNum(process.env.RATE_LIMIT_SUPPORT_MAX, 30),
     rateLimitWindowSeconds: parseNum(process.env.RATE_LIMIT_WINDOW_SECONDS, 60),
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() || undefined,

@@ -87,6 +87,12 @@ export interface RecordPaymentResult {
   expectedAmount?: number;
 }
 
+export interface RiderDispatchCandidate {
+  rider: Rider;
+  pendingOfferIds: string[];
+  activeOrders: Order[];
+}
+
 export interface IDataStore {
   init(): Promise<void>;
   close(): Promise<void>;
@@ -108,7 +114,7 @@ export interface IDataStore {
   getRiderByUserId(userId: string): Promise<Rider | null>;
   listRiders(): Promise<Rider[]>;
   updateRiderPing(riderId: string, point: GeoPoint, nowMs: number, nowIso: string): Promise<Rider | null>;
-  markRidersOffline(riderIds: string[]): Promise<string[]>;
+  markRidersOffline(riderIds: string[], cutoffMs?: number): Promise<string[]>;
 
   // Orders
   createOrderIdempotent(params: {
@@ -143,6 +149,11 @@ export interface IDataStore {
   listExpiredPendingOffers(nowMs: number): Promise<DispatchOffer[]>;
   expireOfferAtomic(offerId: string, nowIso: string): Promise<DispatchOffer | null>;
   hasPendingOfferForOrder(orderId: string, nowMs: number): Promise<boolean>;
+  listPendingOfferOrderIds(orderIds: string[], nowMs: number): Promise<Set<string>>;
+  getRiderDispatchCandidates(
+    riderIds: string[],
+    nowMs: number
+  ): Promise<Map<string, RiderDispatchCandidate>>;
 
   acceptOfferAtomic(params: {
     offerId: string;
@@ -200,6 +211,7 @@ export interface ILocationStore {
   removeRiderFromDispatch(riderId: string): Promise<void>;
   findNearestRiders(center: GeoPoint, radiusKm: number, limit: number): Promise<NearestRiderCandidate[]>;
   findExpiredHeartbeatRiderIds(cutoffMs: number): Promise<string[]>;
+  evictExpiredRiders(cutoffMs: number): Promise<string[]>;
   countOnlineRiders(): Promise<number>;
 }
 

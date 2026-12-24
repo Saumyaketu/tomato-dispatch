@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { createInfrastructure } from '../src/infra/factory.js';
+import { MemoryLocationStore } from '../src/infra/memory/memory-location.js';
+import { RedisLocationStore } from '../src/infra/redis/redis-location.js';
 import { generateId, signWebhookPayload } from '../src/utils/crypto.js';
 
 describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
@@ -458,6 +460,211 @@ describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
       await ctx.worker.stop();
       await ctx.app.close();
       await infra.close();
+    }
+  });
+
+  it('prevents offer flooding when riders reach capacity via pending offers while active_load is 0', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+      dispatchWorkerPollMs: 10,
+      dispatchWorkerConcurrency: 8,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 2,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const restId = actors.restaurants[0]!.id;
+      const restLoc = (await ctx.infra.store.getRestaurantById(restId))!.location;
+      // Place rider 0 slightly closer than rider 1
+      await ctx.riders.ingestLocationPing({
+        riderId: actors.riders[0]!.id,
+        lat: restLoc.lat + 0.0002,
+        lng: restLoc.lng + 0.0002,
+      });
+      await ctx.riders.ingestLocationPing({
+        riderId: actors.riders[1]!.id,
+        lat: restLoc.lat + 0.001,
+        lng: restLoc.lng + 0.001,
+      });
+
+      const cust = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.customers[0]!.token));
+      const rest = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.restaurants[0]!.token));
+
+      // Create 6 READY orders simultaneously (capacity total = 4 across 2 riders, active_load = 0)
+      const orderIds: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const { order } = await ctx.orders.createOrder({
+          actor: cust,
+          idempotencyKey: `flood-${i}-${generateId()}`,
+          input: { restaurant_id: restId, total: 120 },
+        });
+        const body = JSON.stringify({
+          id: `evt_flood_${i}_${generateId()}`,
+          type: 'payment.succeeded',
+          data: { order_id: order.id, amount: 120 },
+        });
+        await ctx.payments.handleWebhook({
+          rawBody: body,
+          signatureHeader: signWebhookPayload(config.paymentWebhookSecret, body, Math.floor(Date.now() / 1000)),
+        });
+        await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'ACCEPTED' });
+        await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'READY' });
+        orderIds.push(order.id);
+      }
+
+      // Process the 6 initial jobs concurrently (matching DispatchWorker concurrency)
+      const jobs = [];
+      for (let i = 0; i < 6; i++) {
+        const j = await ctx.infra.queue.dequeue(200);
+        if (j) jobs.push(j);
+      }
+      assert.equal(jobs.length, 6);
+      await Promise.all(jobs.map((j) => ctx.dispatch.processDispatchJob(j)));
+
+      const r0Offers = await ctx.dispatch.getOffersForRider(actors.riders[0]!.id);
+      const r1Offers = await ctx.dispatch.getOffersForRider(actors.riders[1]!.id);
+
+      assert.equal(r0Offers.length, 2, 'Closest rider must not be flooded beyond capacity');
+      assert.equal(r1Offers.length, 2, 'Second rider must receive remaining 2 pending offers');
+
+      // Remaining 2 orders stay unassigned (not stuck on a flooded rider for 30s)
+      const pendingOrderIds = await ctx.infra.store.listPendingOfferOrderIds(orderIds, Date.now());
+      assert.equal(pendingOrderIds.size, 4);
+    } finally {
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
+
+  it('finds nearby riders at high latitudes (>= 60 deg) without skipping geohash longitude cells (M3)', async () => {
+    const locStore = new MemoryLocationStore();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // Test at ~65 deg N (Oulu) and ~78 deg N (Svalbard) across multiple east-west offsets within 4 km
+    for (const center of [
+      { lat: 65.0121, lng: 25.4651 },
+      { lat: 78.2232, lng: 15.6267 },
+    ]) {
+      const cosLat = Math.cos((center.lat * Math.PI) / 180);
+      const offsetsKm = [-3.2, -1.8, -0.7, 0.7, 1.8, 3.2];
+      const expectedIds: string[] = [];
+
+      for (let i = 0; i < offsetsKm.length; i++) {
+        const riderId = `r-${center.lat}-${i}`;
+        expectedIds.push(riderId);
+        const lng = center.lng + offsetsKm[i]! / (111.32 * cosLat);
+        await locStore.upsertRiderLocation({
+          rider_id: riderId,
+          lat: center.lat,
+          lng,
+          updated_at: nowIso,
+          updated_at_ms: nowMs,
+        });
+      }
+
+      const found = await locStore.findNearestRiders(center, 5, 20);
+      const foundIds = new Set(found.map((c) => c.rider_id));
+      for (const id of expectedIds) {
+        assert.ok(foundIds.has(id), `Expected rider ${id} at lat=${center.lat} to be found`);
+      }
+    }
+  });
+
+  it('does not evict a rider when a fresh location ping races with sweepOfflineRiders (M3)', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      riderOfflineSeconds: 60,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 0,
+        customers: 0,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const riderId = actors.riders[0]!.id;
+
+      // Simulate stale heartbeat just before cutoff, then race a fresh ping with cutoff-guarded sweep
+      const sweepNowMs = Date.now() + 70_000;
+      const cutoffMs = sweepNowMs - config.riderOfflineSeconds * 1000;
+
+      // Fresh ping arrives at sweepNowMs (> cutoffMs)
+      await ctx.infra.store.updateRiderPing(
+        riderId,
+        { lat: 12.972, lng: 77.595 },
+        sweepNowMs,
+        new Date(sweepNowMs).toISOString()
+      );
+      await ctx.infra.locations.upsertRiderLocation({
+        rider_id: riderId,
+        lat: 12.972,
+        lng: 77.595,
+        updated_at: new Date(sweepNowMs).toISOString(),
+        updated_at_ms: sweepNowMs,
+      });
+
+      // Even if a stale ID list included riderId, cutoff-guarded markRidersOffline and sweep must NOT evict
+      const marked = await ctx.infra.store.markRidersOffline([riderId], cutoffMs);
+      assert.deepEqual(marked, []);
+      const evicted = await ctx.riders.sweepOfflineRiders(sweepNowMs);
+      assert.deepEqual(evicted, []);
+
+      const rider = await ctx.infra.store.getRiderById(riderId);
+      assert.equal(rider!.online, true);
+      const nearby = await ctx.infra.locations.findNearestRiders({ lat: 12.972, lng: 77.595 }, 2, 10);
+      assert.equal(nearby.length, 1);
+    } finally {
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
+
+  it('handles Redis error events and malformed cached metadata JSON safely in RedisLocationStore (M3)', async () => {
+    const store = new RedisLocationStore('redis://127.0.0.1:6399');
+    const client = (store as unknown as {
+      redis: {
+        listenerCount: (ev: string) => number;
+        emit: (ev: string, err: Error) => boolean;
+        call: (...args: unknown[]) => Promise<unknown>;
+        mget: (...keys: string[]) => Promise<Array<string | null>>;
+        disconnect: () => void;
+      };
+    }).redis;
+
+    try {
+      assert.ok(client.listenerCount('error') >= 1, 'Redis client must attach an error listener');
+      // Emitting an error event must not throw an uncaught EventEmitter error
+      client.emit('error', new Error('Simulated transient Redis disconnect'));
+
+      // Mock GEOSEARCH returning one rider whose metadata JSON is corrupted
+      client.call = async () => [['rider-corrupt', '0.42', ['77.5946', '12.9716']]];
+      client.mget = async () => ['{corrupt-json'];
+
+      const found = await store.findNearestRiders({ lat: 12.9716, lng: 77.5946 }, 5, 10);
+      assert.equal(found.length, 1);
+      assert.equal(found[0]!.rider_id, 'rider-corrupt');
+      assert.equal(found[0]!.distance_km, 0.42);
+      assert.equal(found[0]!.location.lat, 12.9716);
+      assert.equal(found[0]!.location.lng, 77.5946);
+    } finally {
+      client.disconnect();
     }
   });
 });

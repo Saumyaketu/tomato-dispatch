@@ -85,6 +85,19 @@ export class MemoryLocationStore implements ILocationStore {
     return expired;
   }
 
+  async evictExpiredRiders(cutoffMs: number): Promise<string[]> {
+    const expired: string[] = [];
+    for (const [riderId, lastMs] of this.heartbeats.entries()) {
+      if (lastMs <= cutoffMs) {
+        expired.push(riderId);
+      }
+    }
+    for (const riderId of expired) {
+      await this.removeRiderFromDispatch(riderId);
+    }
+    return expired;
+  }
+
   async countOnlineRiders(): Promise<number> {
     return this.heartbeats.size;
   }

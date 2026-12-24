@@ -155,9 +155,17 @@ export function registerOrderRoutes(
     },
     async (req, reply) => {
       const actor = await authenticate(req, deps.auth);
-      await enforceRateLimit(req, reply, deps, `status:${actor.userId}`, deps.config.rateLimitDefaultMax);
-
       const { id } = req.params as { id: string };
+      // Key per (actor, order) so a single restaurant processing 300+ orders does not trip
+      // a shared user-level bucket across distinct orders.
+      await enforceRateLimit(
+        req,
+        reply,
+        deps,
+        `status:${actor.userId}:${id}`,
+        deps.config.rateLimitDefaultMax
+      );
+
       const parsed = updateOrderStatusSchema.safeParse(req.body);
       if (!parsed.success) {
         throw Errors.badRequest('VALIDATION_ERROR', 'Invalid order status payload', {

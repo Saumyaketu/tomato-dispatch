@@ -28,12 +28,92 @@ interface ScoredCandidate {
 
 export class DispatchService {
   private readonly scheduledRetryUntilMs = new Map<string, number>();
+  private readonly inFlightOrderIds = new Set<string>();
+  private readonly recentInFlightOffersByRider = new Map<
+    string,
+    Array<{ offerId: string; expiresAtMs: number | null }>
+  >();
+  private cachedSurge: { snapshot: SurgeSnapshot; fetchedAtMs: number } | null = null;
+  private activeSurgePromise: Promise<SurgeSnapshot> | null = null;
+  private activeSweepPromise: Promise<number> | null = null;
+  private pendingForcedSweep = false;
 
   constructor(
     private readonly infra: Infrastructure,
     private readonly config: AppConfig,
     private readonly tracking: TrackingHub
   ) {}
+
+  private async getSurgeSnapshotForDispatch(): Promise<SurgeSnapshot> {
+    const nowMs = Date.now();
+    if (this.cachedSurge && nowMs - this.cachedSurge.fetchedAtMs < 250) {
+      return this.cachedSurge.snapshot;
+    }
+    if (this.activeSurgePromise) {
+      return this.activeSurgePromise;
+    }
+    this.activeSurgePromise = this.getSurgeSnapshot()
+      .then((snapshot) => {
+        this.cachedSurge = { snapshot, fetchedAtMs: Date.now() };
+        return snapshot;
+      })
+      .finally(() => {
+        this.activeSurgePromise = null;
+      });
+    return this.activeSurgePromise;
+  }
+
+  private getCombinedPendingCount(
+    riderId: string,
+    dbPendingOfferIds: string[],
+    nowMs: number
+  ): number {
+    const recent = this.recentInFlightOffersByRider.get(riderId);
+    if (!recent || recent.length === 0) {
+      return dbPendingOfferIds.length;
+    }
+    const activeRecent = recent.filter((e) => e.expiresAtMs === null || e.expiresAtMs > nowMs);
+    if (activeRecent.length === 0) {
+      this.recentInFlightOffersByRider.delete(riderId);
+      return dbPendingOfferIds.length;
+    }
+    if (activeRecent.length !== recent.length) {
+      this.recentInFlightOffersByRider.set(riderId, activeRecent);
+    }
+    const merged = new Set(dbPendingOfferIds);
+    for (const entry of activeRecent) {
+      merged.add(entry.offerId);
+    }
+    return merged.size;
+  }
+
+  private reserveInFlightOffer(riderId: string, offerId: string): void {
+    let list = this.recentInFlightOffersByRider.get(riderId);
+    if (!list) {
+      list = [];
+      this.recentInFlightOffersByRider.set(riderId, list);
+    }
+    list.push({ offerId, expiresAtMs: null });
+  }
+
+  private settleInFlightOffer(riderId: string, offerId: string, committed: boolean): void {
+    const list = this.recentInFlightOffersByRider.get(riderId);
+    if (!list) return;
+    if (!committed) {
+      const filtered = list.filter((e) => e.offerId !== offerId);
+      if (filtered.length === 0) {
+        this.recentInFlightOffersByRider.delete(riderId);
+      } else {
+        this.recentInFlightOffersByRider.set(riderId, filtered);
+      }
+      return;
+    }
+    const entry = list.find((e) => e.offerId === offerId);
+    if (entry) {
+      // Keep reservation briefly after DB commit so overlapping concurrent reads never under-count.
+      entry.expiresAtMs = Date.now() + 250;
+    }
+  }
 
   async getSurgeSnapshot(): Promise<SurgeSnapshot> {
     const stats = await this.infra.store.getStats();
@@ -86,36 +166,73 @@ export class DispatchService {
   /**
    * Re-enqueues unassigned READY orders that have no active pending offer,
    * preventing orders from staying stranded after retry exhaustion or supply drops.
+   * Coalesces concurrent sweeps and uses batched pending-offer lookups.
    */
   async sweepUnassignedReadyOrders(
     reason: DispatchJob['reason'] = 'RETRY_NO_RIDER',
     force = false
   ): Promise<number> {
-    const nowMs = Date.now();
-    const readyOrders = await this.infra.store.listOrders({ statuses: ['READY'] });
-    let enqueued = 0;
-
-    for (const order of readyOrders) {
-      if (order.rider_id !== null) {
-        this.scheduledRetryUntilMs.delete(order.id);
-        continue;
-      }
-      const hasPending = await this.infra.store.hasPendingOfferForOrder(order.id, nowMs);
-      if (hasPending) continue;
-
-      if (!force) {
-        const retryUntil = this.scheduledRetryUntilMs.get(order.id) ?? 0;
-        if (retryUntil > nowMs) continue;
-
-        const readyAtMs = order.ready_at ? Date.parse(order.ready_at) : 0;
-        if (readyAtMs > 0 && nowMs - readyAtMs < 500) continue;
-      }
-
-      const attempt = force ? 1 : this.config.dispatchMaxRetryAttempts;
-      await this.enqueueOrder(order.id, reason, attempt, 0);
-      enqueued++;
+    if (this.activeSweepPromise) {
+      if (force) this.pendingForcedSweep = true;
+      return this.activeSweepPromise;
     }
-    return enqueued;
+
+    const run = async (runReason: DispatchJob['reason'], runForce: boolean): Promise<number> => {
+      const nowMs = Date.now();
+      const readyOrders = await this.infra.store.listOrders({ statuses: ['READY'] });
+      const unassigned = readyOrders.filter((o) => {
+        if (o.rider_id !== null) {
+          this.scheduledRetryUntilMs.delete(o.id);
+          return false;
+        }
+        return !this.inFlightOrderIds.has(o.id);
+      });
+
+      if (unassigned.length === 0) return 0;
+
+      const pendingOrderIds = await this.infra.store.listPendingOfferOrderIds(
+        unassigned.map((o) => o.id),
+        nowMs
+      );
+
+      let enqueued = 0;
+      const toEnqueue: Order[] = [];
+      for (const order of unassigned) {
+        if (pendingOrderIds.has(order.id)) continue;
+
+        if (!runForce) {
+          const retryUntil = this.scheduledRetryUntilMs.get(order.id) ?? 0;
+          if (retryUntil > nowMs) continue;
+
+          const readyAtMs = order.ready_at ? Date.parse(order.ready_at) : 0;
+          if (readyAtMs > 0 && nowMs - readyAtMs < 500) continue;
+        }
+        toEnqueue.push(order);
+      }
+
+      if (toEnqueue.length > 0) {
+        const attempt = runForce ? 1 : this.config.dispatchMaxRetryAttempts;
+        await Promise.all(
+          toEnqueue.map((order) => this.enqueueOrder(order.id, runReason, attempt, 0))
+        );
+        enqueued = toEnqueue.length;
+      }
+
+      return enqueued;
+    };
+
+    this.activeSweepPromise = (async () => {
+      let total = await run(reason, force);
+      while (this.pendingForcedSweep) {
+        this.pendingForcedSweep = false;
+        total += await run('ORDER_CANCELLED_RECHECK', true);
+      }
+      return total;
+    })().finally(() => {
+      this.activeSweepPromise = null;
+    });
+
+    return this.activeSweepPromise;
   }
 
   /**
@@ -127,140 +244,161 @@ export class DispatchService {
    *   4. Bonus: Surge-aware radius expansion and aging order priority
    */
   async processDispatchJob(job: DispatchJob): Promise<DispatchOffer | null> {
-    this.scheduledRetryUntilMs.delete(job.order_id);
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-
-    const order = await this.infra.store.getOrderById(job.order_id);
-    if (!order || order.status !== 'READY' || order.rider_id !== null) {
+    if (this.inFlightOrderIds.has(job.order_id)) {
       return null;
     }
+    this.inFlightOrderIds.add(job.order_id);
 
-    const alreadyPending = await this.infra.store.hasPendingOfferForOrder(order.id, nowMs);
-    if (alreadyPending) {
-      return null;
-    }
+    try {
+      this.scheduledRetryUntilMs.delete(job.order_id);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
-    // Never re-offer the same order to a rider who already rejected or timed out.
-    const pastOffers = await this.infra.store.listOffersForOrder(order.id);
-    const excludedRiderIds = new Set(
-      pastOffers
-        .filter((o) => o.status === 'REJECTED' || o.status === 'EXPIRED' || o.status === 'PENDING')
-        .map((o) => o.rider_id)
-    );
+      const [order, pastOffers, surge] = await Promise.all([
+        this.infra.store.getOrderById(job.order_id),
+        this.infra.store.listOffersForOrder(job.order_id),
+        this.getSurgeSnapshotForDispatch(),
+      ]);
 
-    const surge = await this.getSurgeSnapshot();
-    const searchRadiusKm = surge.search_radius_km;
-    const nearby = await this.infra.locations.findNearestRiders(
-      order.pickup_location,
-      searchRadiusKm,
-      40
-    );
-
-    const orderAgeSec = order.ready_at
-      ? Math.max(0, (nowMs - Date.parse(order.ready_at)) / 1000)
-      : 0;
-    const ageBonus = surge.surge_active ? Math.min(1.5, orderAgeSec / 60) : 0;
-
-    const preferred: ScoredCandidate[] = [];
-    const fallback: ScoredCandidate[] = [];
-
-    for (const cand of nearby) {
-      if (excludedRiderIds.has(cand.rider_id)) continue;
-      const rider = await this.infra.store.getRiderById(cand.rider_id);
-      if (!rider || !rider.online) continue;
-      if (rider.active_load >= rider.capacity) continue;
-
-      const pendingForRider = await this.infra.store.listPendingOffersForRider(rider.id, nowMs);
-      const effectiveLoad = rider.active_load + pendingForRider.length;
-
-      let isBatched = false;
-      let batchId: string | null = null;
-      let score = cand.distance_km - ageBonus;
-
-      if (rider.active_load > 0 && rider.capacity >= 2) {
-        const activeOrders = await this.infra.store.listOrders({
-          rider_id: rider.id,
-          statuses: ['READY', 'PICKED_UP'],
-        });
-        const existing = activeOrders[0];
-        if (!existing) continue;
-
-        const pickupGap = haversineKm(existing.pickup_location, order.pickup_location);
-        if (pickupGap > this.config.batchPickupRadiusKm) {
-          continue; // Too far apart to batch sensibly.
-        }
-
-        const detourKm = computeBatchDetourKm({
-          riderLocation: cand.location,
-          existingPickup: existing.pickup_location,
-          existingDropoff: existing.dropoff_location,
-          newPickup: order.pickup_location,
-          newDropoff: order.dropoff_location,
-        });
-        if (detourKm > this.config.batchMaxDetourKm) {
-          continue; // Route detour exceeds limit.
-        }
-
-        isBatched = true;
-        batchId = existing.batch_id ?? generateId();
-        // Slight preference bonus when detour is small during surge or high load.
-        score = detourKm * (surge.surge_active ? 0.7 : 1.0) + cand.distance_km * 0.5 - ageBonus;
+      if (!order || order.status !== 'READY' || order.rider_id !== null) {
+        return null;
       }
 
-      const scored: ScoredCandidate = {
-        rider,
-        distanceKm: cand.distance_km,
-        score: round3(score),
-        isBatched,
-        batchId,
+      if (pastOffers.some((o) => o.status === 'PENDING' && o.expires_at_ms > nowMs)) {
+        return null;
+      }
+
+      // Never re-offer the same order to a rider who already rejected or timed out.
+      const excludedRiderIds = new Set(
+        pastOffers
+          .filter((o) => o.status === 'REJECTED' || o.status === 'EXPIRED' || o.status === 'PENDING')
+          .map((o) => o.rider_id)
+      );
+
+      const searchRadiusKm = surge.search_radius_km;
+      const nearby = await this.infra.locations.findNearestRiders(
+        order.pickup_location,
+        searchRadiusKm,
+        200
+      );
+
+      const eligibleNearby = nearby.filter((c) => !excludedRiderIds.has(c.rider_id));
+      const candidateMap = await this.infra.store.getRiderDispatchCandidates(
+        eligibleNearby.map((c) => c.rider_id),
+        nowMs
+      );
+
+      const orderAgeSec = order.ready_at
+        ? Math.max(0, (nowMs - Date.parse(order.ready_at)) / 1000)
+        : 0;
+      const ageBonus = surge.surge_active ? Math.min(1.5, orderAgeSec / 60) : 0;
+
+      const eligible: ScoredCandidate[] = [];
+
+      for (const cand of eligibleNearby) {
+        const candData = candidateMap.get(cand.rider_id);
+        if (!candData) continue;
+
+        const { rider, pendingOfferIds, activeOrders } = candData;
+        if (!rider.online || rider.active_load >= rider.capacity) continue;
+
+        const pendingCount = this.getCombinedPendingCount(rider.id, pendingOfferIds, nowMs);
+        const effectiveLoad = rider.active_load + pendingCount;
+        // Never flood riders who already have enough active + pending offers to fill capacity.
+        if (effectiveLoad >= rider.capacity) continue;
+
+        let isBatched = false;
+        let batchId: string | null = null;
+        // Spread pending offers across idle riders before stacking multiple pending offers onto one rider.
+        let score = cand.distance_km + pendingCount * 1.5 - ageBonus;
+
+        if (rider.active_load > 0 && rider.capacity >= 2) {
+          const existing = activeOrders[0];
+          if (!existing) continue;
+
+          const pickupGap = haversineKm(existing.pickup_location, order.pickup_location);
+          if (pickupGap > this.config.batchPickupRadiusKm) {
+            continue; // Too far apart to batch sensibly.
+          }
+
+          const detourKm = computeBatchDetourKm({
+            riderLocation: cand.location,
+            existingPickup: existing.pickup_location,
+            existingDropoff: existing.dropoff_location,
+            newPickup: order.pickup_location,
+            newDropoff: order.dropoff_location,
+          });
+          if (detourKm > this.config.batchMaxDetourKm) {
+            continue; // Route detour exceeds limit.
+          }
+
+          isBatched = true;
+          batchId = existing.batch_id ?? generateId();
+          // Slight preference bonus when detour is small during surge or high load.
+          score =
+            detourKm * (surge.surge_active ? 0.7 : 1.0) +
+            cand.distance_km * 0.5 +
+            pendingCount * 1.5 -
+            ageBonus;
+        }
+
+        eligible.push({
+          rider,
+          distanceKm: cand.distance_km,
+          score: round3(score),
+          isBatched,
+          batchId,
+        });
+      }
+
+      if (eligible.length === 0) {
+        if (job.attempt < this.config.dispatchMaxRetryAttempts) {
+          const retryDelayMs = Math.min(3000, 400 * job.attempt);
+          await this.enqueueOrder(order.id, 'RETRY_NO_RIDER', job.attempt + 1, retryDelayMs);
+        }
+        return null;
+      }
+
+      eligible.sort((a, b) => a.score - b.score || a.distanceKm - b.distanceKm);
+      const chosen = eligible[0]!;
+
+      const expiresAtMs = nowMs + this.config.offerTimeoutSeconds * 1000;
+      const offer: DispatchOffer = {
+        id: generateId(),
+        order_id: order.id,
+        rider_id: chosen.rider.id,
+        status: 'PENDING',
+        distance_km: chosen.distanceKm,
+        score: chosen.score,
+        is_batched: chosen.isBatched,
+        batch_id: chosen.batchId,
+        expires_at: new Date(expiresAtMs).toISOString(),
+        expires_at_ms: expiresAtMs,
+        responded_at: null,
+        created_at: nowIso,
       };
 
-      if (effectiveLoad < rider.capacity) {
-        preferred.push(scored);
-      } else {
-        fallback.push(scored);
+      this.reserveInFlightOffer(chosen.rider.id, offer.id);
+      let committed = false;
+      try {
+        await this.infra.store.createOffer(offer);
+        committed = true;
+      } finally {
+        this.settleInFlightOffer(chosen.rider.id, offer.id, committed);
       }
+
+      await this.tracking.publish(order.id, 'offer.created', {
+        offer_id: offer.id,
+        rider_id: offer.rider_id,
+        distance_km: offer.distance_km,
+        is_batched: offer.is_batched,
+        expires_at: offer.expires_at,
+      });
+
+      return offer;
+    } finally {
+      this.inFlightOrderIds.delete(job.order_id);
     }
-
-    const pool = preferred.length > 0 ? preferred : fallback;
-    if (pool.length === 0) {
-      if (job.attempt < this.config.dispatchMaxRetryAttempts) {
-        const retryDelayMs = Math.min(5000, 750 * job.attempt);
-        await this.enqueueOrder(order.id, 'RETRY_NO_RIDER', job.attempt + 1, retryDelayMs);
-      }
-      return null;
-    }
-
-    pool.sort((a, b) => a.score - b.score || a.distanceKm - b.distanceKm);
-    const chosen = pool[0]!;
-
-    const expiresAtMs = nowMs + this.config.offerTimeoutSeconds * 1000;
-    const offer: DispatchOffer = {
-      id: generateId(),
-      order_id: order.id,
-      rider_id: chosen.rider.id,
-      status: 'PENDING',
-      distance_km: chosen.distanceKm,
-      score: chosen.score,
-      is_batched: chosen.isBatched,
-      batch_id: chosen.batchId,
-      expires_at: new Date(expiresAtMs).toISOString(),
-      expires_at_ms: expiresAtMs,
-      responded_at: null,
-      created_at: nowIso,
-    };
-
-    await this.infra.store.createOffer(offer);
-    await this.tracking.publish(order.id, 'offer.created', {
-      offer_id: offer.id,
-      rider_id: offer.rider_id,
-      distance_km: offer.distance_km,
-      is_batched: offer.is_batched,
-      expires_at: offer.expires_at,
-    });
-
-    return offer;
   }
 
   async getOffersForRider(riderId: string): Promise<
@@ -336,6 +474,7 @@ export class DispatchService {
       etaSeconds,
       distanceRemainingKm: totalKm,
     });
+    this.settleInFlightOffer(riderId, offerId, false);
 
     if (!result.ok) {
       if (result.expiredNow && result.offer) {
@@ -420,6 +559,7 @@ export class DispatchService {
       nowMs,
       nowIso,
     });
+    this.settleInFlightOffer(riderId, offerId, false);
 
     if (!result.ok) {
       if (result.reason === 'OFFER_NOT_FOUND') {

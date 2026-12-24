@@ -20,6 +20,7 @@ import type {
   IDataStore,
   RecordPaymentResult,
   RejectOfferResult,
+  RiderDispatchCandidate,
   TransitionOrderFailure,
   TransitionOrderResult,
 } from '../interfaces.js';
@@ -174,15 +175,21 @@ export class MemoryDataStore implements IDataStore {
     });
   }
 
-  async markRidersOffline(riderIds: string[]): Promise<string[]> {
+  async markRidersOffline(riderIds: string[], cutoffMs?: number): Promise<string[]> {
     const changed: string[] = [];
     for (const riderId of riderIds) {
       await this.mutex.withLocks([`rider:${riderId}`], () => {
         const rider = this.riders.get(riderId);
-        if (rider && rider.online) {
-          rider.online = false;
-          changed.push(riderId);
+        if (!rider || !rider.online) return;
+        if (
+          cutoffMs !== undefined &&
+          rider.last_ping_ms !== null &&
+          rider.last_ping_ms > cutoffMs
+        ) {
+          return;
         }
+        rider.online = false;
+        changed.push(riderId);
       });
     }
     return changed;
@@ -466,6 +473,67 @@ export class MemoryDataStore implements IDataStore {
       if (off && off.status === 'PENDING' && off.expires_at_ms > nowMs) return true;
     }
     return false;
+  }
+
+  async listPendingOfferOrderIds(orderIds: string[], nowMs: number): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (const orderId of orderIds) {
+      const ids = this.offersByOrder.get(orderId);
+      if (!ids) continue;
+      for (const id of ids) {
+        const off = this.offers.get(id);
+        if (off && off.status === 'PENDING' && off.expires_at_ms > nowMs) {
+          out.add(orderId);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  async getRiderDispatchCandidates(
+    riderIds: string[],
+    nowMs: number
+  ): Promise<Map<string, RiderDispatchCandidate>> {
+    const out = new Map<string, RiderDispatchCandidate>();
+    if (riderIds.length === 0) return out;
+
+    const neededRiderIds = new Set<string>();
+    for (const riderId of riderIds) {
+      const r = this.riders.get(riderId);
+      if (!r || !r.online || r.active_load >= r.capacity) continue;
+      neededRiderIds.add(riderId);
+      const offerIds = this.offersByRider.get(riderId);
+      const pendingOfferIds: string[] = [];
+      if (offerIds) {
+        for (const oid of offerIds) {
+          const off = this.offers.get(oid);
+          if (off && off.status === 'PENDING' && off.expires_at_ms > nowMs) {
+            pendingOfferIds.push(oid);
+          }
+        }
+      }
+      out.set(riderId, {
+        rider: clone(r),
+        pendingOfferIds,
+        activeOrders: [],
+      });
+    }
+
+    if (neededRiderIds.size > 0) {
+      for (const o of this.orders.values()) {
+        if (
+          o.rider_id &&
+          neededRiderIds.has(o.rider_id) &&
+          (o.status === 'READY' || o.status === 'PICKED_UP')
+        ) {
+          const entry = out.get(o.rider_id);
+          if (entry) entry.activeOrders.push(clone(o));
+        }
+      }
+    }
+
+    return out;
   }
 
   async acceptOfferAtomic(params: {

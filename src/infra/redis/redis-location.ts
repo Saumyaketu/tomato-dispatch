@@ -7,6 +7,19 @@ const GEO_KEY = 'tomato:riders:geo';
 const HEARTBEAT_KEY = 'tomato:riders:heartbeat';
 const META_PREFIX = 'tomato:rider:loc:';
 
+// Atomically evict only riders whose heartbeat is still <= cutoffMs at execution time.
+const EVICT_EXPIRED_LUA = `
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+if #expired == 0 then
+  return {}
+end
+for _, id in ipairs(expired) do
+  redis.call('ZREM', KEYS[1], id)
+  redis.call('ZREM', KEYS[2], id)
+end
+return expired
+`;
+
 /**
  * Production Redis GEO location store:
  * - GEOADD/GEOSEARCH gives O(log(N) + M) spatial indexing and radius queries.
@@ -17,6 +30,11 @@ export class RedisLocationStore implements ILocationStore {
 
   constructor(redisUrl: string) {
     this.redis = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
+    this.redis.on('error', (err) => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error('[RedisLocationStore] Redis error:', err.message);
+      }
+    });
   }
 
   async init(): Promise<void> {
@@ -83,10 +101,15 @@ export class RedisLocationStore implements ILocationStore {
     for (let i = 0; i < results.length; i++) {
       const [riderId, distStr, [lngStr, latStr]] = results[i]!;
       const metaRaw = metas[i];
-      let loc: RiderLocationSnapshot;
+      let loc: RiderLocationSnapshot | null = null;
       if (metaRaw) {
-        loc = JSON.parse(metaRaw) as RiderLocationSnapshot;
-      } else {
+        try {
+          loc = JSON.parse(metaRaw) as RiderLocationSnapshot;
+        } catch {
+          loc = null;
+        }
+      }
+      if (!loc) {
         loc = {
           rider_id: riderId,
           lat: Number(latStr),
@@ -106,6 +129,17 @@ export class RedisLocationStore implements ILocationStore {
 
   async findExpiredHeartbeatRiderIds(cutoffMs: number): Promise<string[]> {
     return this.redis.zrangebyscore(HEARTBEAT_KEY, '-inf', String(cutoffMs));
+  }
+
+  async evictExpiredRiders(cutoffMs: number): Promise<string[]> {
+    const res = (await this.redis.eval(
+      EVICT_EXPIRED_LUA,
+      2,
+      HEARTBEAT_KEY,
+      GEO_KEY,
+      String(cutoffMs)
+    )) as string[] | null;
+    return Array.isArray(res) ? res.map(String) : [];
   }
 
   async countOnlineRiders(): Promise<number> {
