@@ -327,6 +327,7 @@ export class DispatchService {
             existingDropoff: existing.dropoff_location,
             newPickup: order.pickup_location,
             newDropoff: order.dropoff_location,
+            existingPickedUp: existing.status === 'PICKED_UP',
           });
           if (detourKm > this.config.batchMaxDetourKm) {
             continue; // Route detour exceeds limit.

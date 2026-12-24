@@ -5,7 +5,9 @@ import { loadConfig } from '../src/config.js';
 import { createInfrastructure } from '../src/infra/factory.js';
 import { MemoryLocationStore } from '../src/infra/memory/memory-location.js';
 import { RedisLocationStore } from '../src/infra/redis/redis-location.js';
+import { RedisRateLimiter } from '../src/infra/redis/redis-ratelimit.js';
 import { generateId, signWebhookPayload } from '../src/utils/crypto.js';
+import { computeBatchDetourKm } from '../src/utils/geo.js';
 
 describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
   it('prevents double assignment when multiple offers exist and are accepted in parallel', async () => {
@@ -663,6 +665,146 @@ describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
       assert.equal(found[0]!.distance_km, 0.42);
       assert.equal(found[0]!.location.lat, 12.9716);
       assert.equal(found[0]!.location.lng, 77.5946);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it('assigns a shared batch_id to both Order 1 and Order 2 (and their assignments) when batched (Bonus)', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+      batchPickupRadiusKm: 1.5,
+      batchMaxDetourKm: 5.0,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const riderId = actors.riders[0]!.id;
+      const restId = actors.restaurants[0]!.id;
+      const cust = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.customers[0]!.token));
+      const rest = await ctx.auth.resolveContext(ctx.auth.verifyToken(actors.restaurants[0]!.token));
+
+      const createAndReady = async (idx: number) => {
+        const { order } = await ctx.orders.createOrder({
+          actor: cust,
+          idempotencyKey: `batch-shared-${idx}-${generateId()}`,
+          input: {
+            restaurant_id: restId,
+            total: 150,
+            dropoff: { lat: 12.9816, lng: 77.6046 },
+          },
+        });
+        const body = JSON.stringify({
+          id: `evt_bs_${idx}_${generateId()}`,
+          type: 'payment.succeeded',
+          data: { order_id: order.id, amount: 150 },
+        });
+        await ctx.payments.handleWebhook({
+          rawBody: body,
+          signatureHeader: signWebhookPayload(config.paymentWebhookSecret, body, Math.floor(Date.now() / 1000)),
+        });
+        await ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'ACCEPTED' });
+        return ctx.orders.transitionStatus({ actor: rest, orderId: order.id, targetStatus: 'READY' });
+      };
+
+      const order1 = await createAndReady(1);
+      const job1 = await ctx.infra.queue.dequeue(200);
+      assert.ok(job1);
+      const offer1 = await ctx.dispatch.processDispatchJob(job1);
+      assert.ok(offer1);
+      assert.equal(offer1.is_batched, false);
+      await ctx.dispatch.acceptOffer(riderId, offer1.id);
+
+      const order2 = await createAndReady(2);
+      const job2 = await ctx.infra.queue.dequeue(200);
+      assert.ok(job2);
+      const offer2 = await ctx.dispatch.processDispatchJob(job2);
+      assert.ok(offer2);
+      assert.equal(offer2.is_batched, true);
+      assert.ok(offer2.batch_id);
+      const acc2 = await ctx.dispatch.acceptOffer(riderId, offer2.id);
+
+      const refreshed1 = await ctx.infra.store.getOrderById(order1.id);
+      const refreshed2 = await ctx.infra.store.getOrderById(order2.id);
+      assert.ok(refreshed1?.batch_id, 'Order 1 must receive the shared batch_id');
+      assert.equal(refreshed1.batch_id, refreshed2?.batch_id, 'Both orders must share batch_id');
+      assert.equal(refreshed1.batch_id, acc2.batch_id);
+
+      const activeAsgs = await ctx.infra.store.listActiveAssignmentsForRider(riderId);
+      assert.equal(activeAsgs.length, 2);
+      assert.equal(activeAsgs[0]!.batch_id, refreshed1.batch_id);
+      assert.equal(activeAsgs[1]!.batch_id, refreshed1.batch_id);
+    } finally {
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
+
+  it('computes batch detour without returning to existingPickup once Order 1 is PICKED_UP (Bonus)', () => {
+    // Order 1 pickup (12.97,77.57) and dropoff (12.97,77.63) lie on an east-west axis,
+    // while the rider is now north at (12.995,77.60) right next to Order 2 pickup (12.995,77.60).
+    // With existingPickedUp=true, the rider does not backtrack to (12.97,77.57).
+    const params = {
+      riderLocation: { lat: 12.995, lng: 77.6 },
+      existingPickup: { lat: 12.97, lng: 77.57 },
+      existingDropoff: { lat: 12.97, lng: 77.63 },
+      newPickup: { lat: 12.995, lng: 77.6 },
+      newDropoff: { lat: 12.97, lng: 77.632 },
+    };
+
+    const detourPickedUp = computeBatchDetourKm({ ...params, existingPickedUp: true });
+    const detourNotPickedUp = computeBatchDetourKm({ ...params, existingPickedUp: false });
+
+    assert.ok(detourPickedUp < 0.5, `Expected tiny forward detour after PICKED_UP, got ${detourPickedUp}`);
+    assert.ok(
+      detourNotPickedUp > detourPickedUp + 1.5,
+      `Expected un-picked-up detour (${detourNotPickedUp}) to reflect returning to existingPickup`
+    );
+  });
+
+  it('executes atomic sliding-window Lua check in RedisRateLimiter matching MemoryRateLimiter (Bonus)', async () => {
+    const limiter = new RedisRateLimiter('redis://127.0.0.1:6399');
+    const client = (limiter as unknown as {
+      redis: {
+        listenerCount: (ev: string) => number;
+        emit: (ev: string, err: Error) => boolean;
+        eval: (...args: unknown[]) => Promise<unknown>;
+        disconnect: () => void;
+      };
+    }).redis;
+
+    try {
+      assert.ok(client.listenerCount('error') >= 1);
+      client.emit('error', new Error('Simulated Redis error'));
+
+      let calls = 0;
+      client.eval = async (script: unknown, numKeys: unknown, key: unknown) => {
+        assert.ok(String(script).includes('ZREMRANGEBYSCORE'));
+        assert.ok(String(script).includes('ZADD'));
+        assert.equal(numKeys, 1);
+        assert.equal(key, 'tomato:rl:status:u1');
+        calls++;
+        return calls <= 2 ? [1, 2 - calls, 60] : [0, 0, 59];
+      };
+
+      const r1 = await limiter.check('status:u1', 2, 60);
+      const r2 = await limiter.check('status:u1', 2, 60);
+      const r3 = await limiter.check('status:u1', 2, 60);
+
+      assert.deepEqual(r1, { allowed: true, limit: 2, remaining: 1, resetSeconds: 60 });
+      assert.deepEqual(r2, { allowed: true, limit: 2, remaining: 0, resetSeconds: 60 });
+      assert.deepEqual(r3, { allowed: false, limit: 2, remaining: 0, resetSeconds: 59 });
     } finally {
       client.disconnect();
     }

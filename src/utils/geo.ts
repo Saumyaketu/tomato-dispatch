@@ -47,7 +47,36 @@ export function computeBatchDetourKm(params: {
   existingDropoff: GeoPoint;
   newPickup: GeoPoint;
   newDropoff: GeoPoint;
+  existingPickedUp?: boolean;
 }): number {
+  if (params.existingPickedUp) {
+    // Order 1 is already picked up; rider never returns to existingPickup.
+    const direct = haversineKm(params.riderLocation, params.existingDropoff);
+    const toNewPickup = haversineKm(params.riderLocation, params.newPickup);
+
+    const routePickThenDrop1ThenDrop2 =
+      toNewPickup +
+      haversineKm(params.newPickup, params.existingDropoff) +
+      haversineKm(params.existingDropoff, params.newDropoff);
+
+    const routePickThenDrop2ThenDrop1 =
+      toNewPickup +
+      haversineKm(params.newPickup, params.newDropoff) +
+      haversineKm(params.newDropoff, params.existingDropoff);
+
+    const routeDrop1ThenPickThenDrop2 =
+      direct +
+      haversineKm(params.existingDropoff, params.newPickup) +
+      haversineKm(params.newPickup, params.newDropoff);
+
+    const batched = Math.min(
+      routePickThenDrop1ThenDrop2,
+      routePickThenDrop2ThenDrop1,
+      routeDrop1ThenPickThenDrop2
+    );
+    return Math.max(0, batched - direct);
+  }
+
   const direct =
     haversineKm(params.riderLocation, params.existingPickup) +
     haversineKm(params.existingPickup, params.existingDropoff);

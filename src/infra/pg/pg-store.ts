@@ -820,9 +820,33 @@ export class PostgresDataStore implements IDataStore {
         return { ok: false, reason: 'RIDER_AT_CAPACITY', offer, rider };
       }
 
+      let effectiveBatchId = offer.batch_id;
+      if (offer.is_batched && offer.batch_id) {
+        const existingBatchRes = await client.query(
+          `SELECT batch_id FROM assignments
+           WHERE rider_id = $1 AND status = 'ACTIVE' AND batch_id IS NOT NULL
+           LIMIT 1`,
+          [rider.id]
+        );
+        if (existingBatchRes.rows[0]?.batch_id) {
+          effectiveBatchId = String(existingBatchRes.rows[0].batch_id);
+        }
+        await client.query(
+          `UPDATE assignments SET batch_id = $2
+           WHERE rider_id = $1 AND status = 'ACTIVE' AND batch_id IS NULL`,
+          [rider.id, effectiveBatchId]
+        );
+        await client.query(
+          `UPDATE orders SET batch_id = $2, updated_at = $3
+           WHERE rider_id = $1 AND status IN ('READY', 'PICKED_UP') AND batch_id IS NULL`,
+          [rider.id, effectiveBatchId, params.nowIso]
+        );
+      }
+
       const accOff = await client.query(
-        `UPDATE dispatch_offers SET status = 'ACCEPTED', responded_at = $2 WHERE id = $1 RETURNING *`,
-        [offer.id, params.nowIso]
+        `UPDATE dispatch_offers SET status = 'ACCEPTED', responded_at = $2, batch_id = $3
+         WHERE id = $1 RETURNING *`,
+        [offer.id, params.nowIso, effectiveBatchId]
       );
       const sibRes = await client.query(
         `UPDATE dispatch_offers SET status = 'CANCELLED', responded_at = $3
@@ -834,7 +858,7 @@ export class PostgresDataStore implements IDataStore {
       const asgRes = await client.query(
         `INSERT INTO assignments (id, order_id, rider_id, offer_id, batch_id, status, assigned_at)
          VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6) RETURNING *`,
-        [generateId(), order.id, rider.id, offer.id, offer.batch_id, params.nowIso]
+        [generateId(), order.id, rider.id, offer.id, effectiveBatchId, params.nowIso]
       );
 
       const updOrd = await client.query(
@@ -842,7 +866,7 @@ export class PostgresDataStore implements IDataStore {
          SET rider_id = $2, assigned_at = $3, batch_id = $4,
              eta_seconds = $5, distance_remaining_km = $6, updated_at = $3
          WHERE id = $1 RETURNING *`,
-        [order.id, rider.id, params.nowIso, offer.batch_id, params.etaSeconds, params.distanceRemainingKm]
+        [order.id, rider.id, params.nowIso, effectiveBatchId, params.etaSeconds, params.distanceRemainingKm]
       );
 
       // CHECK (active_load <= capacity) guarantees zero capacity overflow.

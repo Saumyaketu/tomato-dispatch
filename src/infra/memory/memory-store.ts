@@ -604,8 +604,29 @@ export class MemoryDataStore implements IDataStore {
         }
 
         // All invariants satisfied — commit atomically.
+        let effectiveBatchId = offer.batch_id;
+        if (offer.is_batched && offer.batch_id) {
+          for (const a of this.assignments.values()) {
+            if (a.rider_id === rider.id && a.status === 'ACTIVE' && a.batch_id) {
+              effectiveBatchId = a.batch_id;
+              break;
+            }
+          }
+          for (const a of this.assignments.values()) {
+            if (a.rider_id === rider.id && a.status === 'ACTIVE' && a.batch_id === null) {
+              a.batch_id = effectiveBatchId;
+              const existingOrder = this.orders.get(a.order_id);
+              if (existingOrder && existingOrder.batch_id === null) {
+                existingOrder.batch_id = effectiveBatchId;
+                existingOrder.updated_at = params.nowIso;
+              }
+            }
+          }
+        }
+
         offer.status = 'ACCEPTED';
         offer.responded_at = params.nowIso;
+        offer.batch_id = effectiveBatchId;
 
         const cancelledSiblingOfferIds: string[] = [];
         const orderOfferIds = this.offersByOrder.get(order.id);
@@ -626,7 +647,7 @@ export class MemoryDataStore implements IDataStore {
           order_id: order.id,
           rider_id: rider.id,
           offer_id: offer.id,
-          batch_id: offer.batch_id,
+          batch_id: effectiveBatchId,
           status: 'ACTIVE',
           assigned_at: params.nowIso,
           ended_at: null,
@@ -636,7 +657,7 @@ export class MemoryDataStore implements IDataStore {
 
         order.rider_id = rider.id;
         order.assigned_at = params.nowIso;
-        order.batch_id = offer.batch_id;
+        order.batch_id = effectiveBatchId;
         order.eta_seconds = params.etaSeconds;
         order.distance_remaining_km = params.distanceRemainingKm;
         order.updated_at = params.nowIso;
