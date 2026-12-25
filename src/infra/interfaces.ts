@@ -113,7 +113,12 @@ export interface IDataStore {
   getRiderById(id: string): Promise<Rider | null>;
   getRiderByUserId(userId: string): Promise<Rider | null>;
   listRiders(): Promise<Rider[]>;
-  updateRiderPing(riderId: string, point: GeoPoint, nowMs: number, nowIso: string): Promise<Rider | null>;
+  updateRiderPing(
+    riderId: string,
+    point: GeoPoint,
+    nowMs: number,
+    nowIso: string
+  ): Promise<{ rider: Rider; wasOffline: boolean } | null>;
   markRidersOffline(riderIds: string[], cutoffMs?: number): Promise<string[]>;
 
   // Orders

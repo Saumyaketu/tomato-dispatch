@@ -45,18 +45,16 @@ export class RiderService {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    const prevRider = await this.infra.store.getRiderById(params.riderId);
-    const wasOffline = Boolean(prevRider && !prevRider.online);
-
-    const updatedRider = await this.infra.store.updateRiderPing(
+    const pingResult = await this.infra.store.updateRiderPing(
       params.riderId,
       { lat: params.lat, lng: params.lng },
       nowMs,
       nowIso
     );
-    if (!updatedRider) {
+    if (!pingResult) {
       throw Errors.notFound('RIDER_NOT_FOUND', `Rider ${params.riderId} not found`);
     }
+    const { rider: updatedRider, wasOffline } = pingResult;
 
     const snapshot: RiderLocationSnapshot = {
       rider_id: params.riderId,
@@ -72,14 +70,22 @@ export class RiderService {
     await this.infra.locations.upsertRiderLocation(snapshot);
 
     if (wasOffline && this.dispatch) {
-      await this.dispatch.sweepUnassignedReadyOrders('RETRY_NO_RIDER', true);
+      const dispatch = this.dispatch;
+      setImmediate(() => {
+        void dispatch.sweepUnassignedReadyOrders('RETRY_NO_RIDER', true).catch((err) => {
+          console.error('[RiderService] background sweep error:', err);
+        });
+      });
     }
 
-    // Broadcast updated location + recomputed ETA to every active order assigned to this rider.
-    const activeOrders = await this.infra.store.listOrders({
-      rider_id: params.riderId,
-      statuses: ['READY', 'PICKED_UP'],
-    });
+    // Skip relational order lookups/updates entirely when the rider has no active deliveries.
+    const activeOrders =
+      updatedRider.active_load > 0
+        ? await this.infra.store.listOrders({
+            rider_id: params.riderId,
+            statuses: ['READY', 'PICKED_UP'],
+          })
+        : [];
 
     const routeInputs: BatchRouteOrderInput[] = activeOrders.map((o) => ({
       id: o.id,

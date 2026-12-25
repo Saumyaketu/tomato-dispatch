@@ -1025,4 +1025,53 @@ describe('G1 Dispatch Concurrency, Timeout, Offline & Scale Race Tests', () => {
       await infra.close();
     }
   });
+
+  it('skips orders queries during idle rider location pings (active_load === 0)', async () => {
+    const config = loadConfig({
+      port: 0,
+      nodeEnv: 'test',
+      storageMode: 'memory',
+      rateLimitEnabled: false,
+    });
+    const infra = await createInfrastructure(config);
+    const ctx = await buildApp(config, infra);
+
+    try {
+      const actors = await ctx.auth.createEvalActors({
+        riders: 1,
+        restaurants: 0,
+        customers: 0,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      });
+      const riderId = actors.riders[0]!.id;
+
+      let listOrdersCalls = 0;
+      let getRiderCalls = 0;
+      const origListOrders = ctx.infra.store.listOrders.bind(ctx.infra.store);
+      const origGetRider = ctx.infra.store.getRiderById.bind(ctx.infra.store);
+      ctx.infra.store.listOrders = async (...args) => {
+        listOrdersCalls++;
+        return origListOrders(...args);
+      };
+      ctx.infra.store.getRiderById = async (...args) => {
+        getRiderCalls++;
+        return origGetRider(...args);
+      };
+
+      const res = await ctx.riders.ingestLocationPing({
+        riderId,
+        lat: 12.9721,
+        lng: 77.5951,
+        speed_kmh: 25,
+      });
+      assert.equal(res.online, true);
+      assert.equal(res.active_orders, 0);
+      assert.equal(getRiderCalls, 0, 'Idle ping should not call getRiderById separately');
+      assert.equal(listOrdersCalls, 0, 'Idle ping must skip listOrders when active_load === 0');
+    } finally {
+      await ctx.app.close();
+      await infra.close();
+    }
+  });
 });

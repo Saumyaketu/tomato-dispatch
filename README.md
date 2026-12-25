@@ -68,8 +68,8 @@ docker compose up --build
 | `POST /api/riders/:id/offers/:offerId/reject` | Matching `rider` / `admin` | Marks offer `REJECTED` and immediately re-enqueues next rider. |
 | `GET /api/orders/:id/track` | Owner / assigned / `admin` (`Authorization` or `?token=`) | SSE stream: `snapshot`, `order.status`, `rider.assigned`, `rider.location` (with updated `eta_seconds`), `order.delivered`, `order.cancelled`, 15s keep-alive heartbeats. |
 | `POST /api/payments/webhook` *(test hook)* | `X-Signature: t=<unix>,v1=<hex>` | Verifies HMAC-SHA256 over `"<t>.<rawBody>"` with `PAYMENT_WEBHOOK_SECRET` (`whsec_aiopen_r2_test`), rejects bad signatures & stale timestamps (`> 300s`), deduplicates event `id` idempotently (`200 { duplicate: true }`), checks amount. |
-| `POST /api/support/ask` | Authenticated | Executes real tool calls (`get_order_snapshot`, `get_dispatch_history`, `get_rider_telemetry`, `classify_delay_reason`) and returns grounded answer + `delay_classification`. Uses OpenAI/Gemini when API key is set; otherwise uses deterministic grounded synthesis. |
-| `POST /api/eval/actors` *(test hook)* | `ENABLE_EVAL_HOOKS=true` | Returns `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}` seeded online near `near`. |
+| `POST /api/support/ask` | Authenticated | Executes real tool calls (`get_order_snapshot`, `get_dispatch_history`, `get_rider_telemetry`, `classify_delay_reason`) and returns grounded answer + `delay_classification`. Uses Gemini (default) / OpenAI when API key is set; otherwise uses deterministic grounded synthesis. |
+| `POST /api/eval/actors` *(test hook)* | `ENABLE_EVAL_HOOKS=true` | Returns `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}` seeded online near `near`. (`/api/eval/admin-token` and `/api/eval/sign-webhook` additionally require admin JWT or `X-Eval-Secret`.) |
 | `GET /api/ops/surge`, `/api/ops/metrics`, `/api/ops/delays` | Public (`/surge`) / `admin` | Surge multiplier, invariant check (`double_assigned_orders === 0`), delay classification summary. |
 
 ### Consistent Error Format
@@ -99,9 +99,9 @@ docker compose up --build
    - If expired, the offer is marked `EXPIRED`, `409 OFFER_EXPIRED` is returned, and the order is immediately re-enqueued for the next nearest rider (excluding riders who already timed out or rejected that order).
 
 3. **How location writes scale**
-   - Pings hit Redis (`GEOADD` + `ZADD` heartbeat + TTL metadata hash) in a single pipeline — O(log N) per write, no heavy row-lock churn on the relational orders index during idle movement.
-   - Nearest-rider lookups run `GEOSEARCH ... BYRADIUS ... ASC COUNT 40` in O(log N + M) without full-table scans.
-   - Silent riders (>60s) are evicted cheaply via `ZRANGEBYSCORE` on the heartbeat sorted set.
+   - Pings hit Redis (`GEOADD` + `ZADD` heartbeat + TTL metadata hash) in a single pipeline — O(log N) per write — and sync the rider's online/location row in PostgreSQL (`UPDATE riders`). When `active_load === 0`, the handler skips `orders` lookups and ETA updates completely (zero relational `orders` churn during idle movement), and any offline→online recovery sweep runs asynchronously off the HTTP path (`setImmediate`).
+   - Nearest-rider lookups run `GEOSEARCH ... BYRADIUS ... ASC COUNT 200` in O(log N + M) without full-table scans, followed by batched candidate queries.
+   - Silent riders (>60s) are evicted atomically via Lua `ZRANGEBYSCORE` + `ZREM` on the heartbeat sorted set and `cutoffMs`-guarded PostgreSQL updates.
    - Realtime updates fan out through Pub/Sub so multiple API replicas can serve SSE connections horizontally.
 
 ---

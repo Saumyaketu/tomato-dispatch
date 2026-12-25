@@ -306,15 +306,23 @@ export class PostgresDataStore implements IDataStore {
     point: GeoPoint,
     nowMs: number,
     nowIso: string
-  ): Promise<Rider | null> {
+  ): Promise<{ rider: Rider; wasOffline: boolean } | null> {
     const res = await this.pool.query(
-      `UPDATE riders
+      `WITH prev AS (
+         SELECT online FROM riders WHERE id = $1
+       )
+       UPDATE riders
        SET last_lat = $2, last_lng = $3, last_ping_at = $4, last_ping_ms = $5, online = TRUE
        WHERE id = $1
-       RETURNING *`,
+       RETURNING *, COALESCE((SELECT NOT online FROM prev), FALSE) AS was_offline`,
       [riderId, point.lat, point.lng, nowIso, nowMs]
     );
-    return res.rows[0] ? mapRider(res.rows[0]) : null;
+    if (!res.rows[0]) return null;
+    const row = res.rows[0] as Record<string, unknown>;
+    return {
+      rider: mapRider(row),
+      wasOffline: Boolean(row.was_offline),
+    };
   }
 
   async markRidersOffline(riderIds: string[], cutoffMs?: number): Promise<string[]> {

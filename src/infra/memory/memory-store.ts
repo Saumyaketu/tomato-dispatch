@@ -163,15 +163,16 @@ export class MemoryDataStore implements IDataStore {
     point: GeoPoint,
     nowMs: number,
     nowIso: string
-  ): Promise<Rider | null> {
+  ): Promise<{ rider: Rider; wasOffline: boolean } | null> {
     return this.mutex.withLocks([`rider:${riderId}`], () => {
       const rider = this.riders.get(riderId);
       if (!rider) return null;
+      const wasOffline = !rider.online;
       rider.last_location = { lat: point.lat, lng: point.lng };
       rider.last_ping_at = nowIso;
       rider.last_ping_ms = nowMs;
       rider.online = true;
-      return clone(rider);
+      return { rider: clone(rider), wasOffline };
     });
   }
 
