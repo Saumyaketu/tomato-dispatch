@@ -10,6 +10,8 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "true"
       - key: STORAGE_MODE
         value: memory
       - key: ENABLE_EVAL_HOOKS

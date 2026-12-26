@@ -2,6 +2,8 @@
 
 Backend service for high-frequency food delivery dispatch, live rider GPS ingestion, realtime SSE tracking with ETA, HMAC-signed idempotent payment webhooks, and tool-grounded AI support.
 
+> See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system diagram, PostgreSQL + Redis data model, concurrency invariants, and engineering trade-offs.
+
 ## Architecture
 
 ```mermaid
@@ -141,3 +143,45 @@ See [`.env.example`](.env.example) for the complete list. Key required deploymen
 - `ENABLE_EVAL_HOOKS=true`
 - `JWT_SECRET`
 - Optional: `GEMINI_API_KEY` or `OPENAI_API_KEY` for LLM synthesis on top of grounded tool outputs.
+
+---
+
+## Test Logins & Quick Demo Access
+
+1. **Seeded Admin Account** (created automatically on startup via `AuthService.seedAdminIfNeeded()`):
+   - **Email:** `admin@tomato.live` (override with `ADMIN_EMAIL`)
+   - **Password:** `admin12345` (override with `ADMIN_PASSWORD`)
+   - **Role:** `admin`
+
+2. **Interactive Demo Console (`/demo`)**:
+   - Open `http://localhost:3000/demo` (or `/` which redirects to `/demo`) to seed customers, restaurants, and riders with one click, trigger HMAC-signed payment webhooks, accept/reject offers, watch live SSE tracking, and test `/api/support/ask`.
+
+3. **Eval Actor Provisioning (`POST /api/eval/actors`)**:
+   - When `ENABLE_EVAL_HOOKS=true`, calling `POST /api/eval/actors` provisions riders, restaurants, and customers with valid JWTs and default password `eval-actor-password` (or register any role via `POST /api/auth/register`).
+
+---
+
+## Feature Status
+
+| Area | Status | Details |
+|---|---|---|
+| Auth & RBAC (`M1`) | Done | `scrypt` password hashing, HS256 JWTs (`customer`, `restaurant`, `rider`, `admin`), Zod validation, consistent error envelope |
+| Order Lifecycle & Idempotency (`M2`) | Done | `Idempotency-Key` replay (`200` + `X-Idempotency-Replayed`) & conflict (`409`), strict state machine, payment-gated accept |
+| Spatial Rider Tracking (`M3`) | Done | 5s GPS ping ingestion, Redis `GEOADD`/`GEOSEARCH` & `ZSET` 60s offline Lua eviction (+ in-memory geohash twin) |
+| Async Dispatch & Race Safety (`M4`) | Done | Queue-driven `DispatchWorker`, canonical lock order (`order -> rider -> offer`), 30s timeout sweeper, DB partial unique index |
+| Realtime SSE & Live ETA (`M5`) | Done | `/api/orders/:id/track` & `/api/restaurants/:id/stream`, subscribe-before-snapshot buffering, 15s keep-alive heartbeats, Pub/Sub fan-out |
+| Signed Payment Webhooks (`M6`) | Done | Raw-body HMAC-SHA256 `X-Signature` verification, 300s replay window, idempotent `payment_events` deduplication |
+| Tool-Grounded AI Support (`M7`) | Done | Ownership-checked tools (`get_order_snapshot`, `get_dispatch_history`, `get_rider_telemetry`, `classify_delay_reason`), Gemini/OpenAI + deterministic fallback |
+| Bonus: Batching, Surge & Rate Limits | Done | 2-order route batching (`batch_id`, detour & pickup radius caps), demand/supply surge multiplier & priority boost, sliding-window rate limits |
+| Docs, Demo UI & Simulator | Done | OpenAPI UI at `/docs`, interactive console at `/demo`, load simulator (`npm run simulate`), 28 integration & race tests passing |
+
+---
+
+## AI Usage Log
+
+| Phase | How AI Was Used | Verification & Human Oversight |
+|---|---|---|
+| Architecture & Scaffolding | Drafted modular Fastify 5 + TypeScript layout and dual-storage interfaces (`postgres-redis` and `memory`) | Reviewed all interfaces, schema constraints, and lifecycle state transitions against requirements |
+| Core Modules & Concurrency | Assisted with implementing dispatch locking, Redis Lua eviction/rate-limit scripts, SSE buffering, and support delay classification | Audited race conditions manually and verified with concurrency tests (`tests/dispatch-race.test.ts` — 100 riders / 300 orders burst) |
+| Testing & Load Simulation | Generated integration, edge-case, and G2 simulator scenarios (`tests/*.test.ts`, `scripts/simulator.ts`) | Ran `npm run typecheck`, `npm run build`, and `npm test` after every edit to verify zero double assignments and zero capacity overflows |
+| Documentation & Submission Prep | Structured `README.md`, `ARCHITECTURE.md` diagrams/trade-offs, and submission checklist verification | Cross-checked all documented endpoints, env vars, tool names, and metrics directly against source files |
